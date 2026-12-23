@@ -188,3 +188,39 @@ test('smart clean includes lossless compact candidate alongside prune and comput
   assert.equal('altArt' in nextMonsters['custom::Boss'], false);
   assert.equal(nextMonsters['custom::Boss'].hp.average, 100);
 });
+
+test('smart clean immediately detects newly added monsters even when key is in activeKeys (no F5 required)', () => {
+  const plan = buildSmartCleanPlan({
+    sceneReady: true,
+    sceneMeta: {
+      'com.bestiary/monsters': {
+        'XMM::Goblin': {
+          name: '哥布林',
+          hp: { average: 7 },
+          miscTags: ['MA'],
+          soundClip: { type: 'internal', path: 'bestiary/goblin.opus' },
+          _suiteContent: { authored: false },
+        },
+      },
+    },
+    activeKeys: {
+      scene: new Set(['com.bestiary/monsters']),
+      room: new Set(),
+    },
+  });
+
+  assert.ok(plan.sceneCandidates.some(c => c.action === 'prune' && c.key === 'com.bestiary/monsters'));
+  assert.ok(plan.sceneCandidates.some(c => c.action === 'compact' && c.key === 'com.bestiary/monsters'));
+
+  // Locked key must still be skipped
+  const lockedPlan = buildSmartCleanPlan({
+    sceneReady: true,
+    sceneMeta: {
+      'com.bestiary/monsters': {
+        'XMM::Goblin': { name: '哥布林', hp: { average: 7 }, miscTags: ['MA'], _suiteContent: { authored: false } },
+      },
+    },
+    protectedKeys: { scene: new Set(['com.bestiary/monsters']), room: new Set() },
+  });
+  assert.equal(lockedPlan.sceneCandidates.length, 0);
+});

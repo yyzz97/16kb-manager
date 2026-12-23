@@ -115,7 +115,7 @@ function detectSupersededNamespaces(sceneMeta, roomMeta) {
   return superseded;
 }
 
-function collectCharacterCardSafeCleanup(meta, protectedSet, activeSet) {
+function collectCharacterCardSafeCleanup(meta, protectedSet) {
   const safeKeys = [];
   const deletedIds = new Set(
     Array.isArray(meta['com.obr-suite/workbench/deleted-cards'])
@@ -133,7 +133,7 @@ function collectCharacterCardSafeCleanup(meta, protectedSet, activeSet) {
   for (const key of Object.keys(meta)) {
     if (!key.startsWith('com.character-cards/scene-card/')) continue;
     const cid = key.slice('com.character-cards/scene-card/'.length);
-    if (deletedIds.has(cid) && !protectedSet.has(key) && !activeSet.has(key)) {
+    if (deletedIds.has(cid) && !protectedSet.has(key)) {
       safeKeys.push({
         key,
         bytes: entryBytes(key, meta[key]),
@@ -148,7 +148,7 @@ function collectCharacterCardSafeCleanup(meta, protectedSet, activeSet) {
   for (const [key, val] of Object.entries(meta)) {
     if (!key.startsWith('com.character-cards/shared-card/')) continue;
     if (val !== false) continue;
-    if (protectedSet.has(key) || activeSet.has(key)) continue;
+    if (protectedSet.has(key)) continue;
     const cid = key.slice('com.character-cards/shared-card/'.length);
     if (listRoomIds.has(cid) || keptSceneCardIds.has(cid)) continue;
     safeKeys.push({
@@ -162,10 +162,10 @@ function collectCharacterCardSafeCleanup(meta, protectedSet, activeSet) {
   return safeKeys;
 }
 
-function collectReimportableSubtreePrunes(meta, protectedSet, activeSet, alreadyDeleting) {
+function collectReimportableSubtreePrunes(meta, protectedSet, alreadyDeleting) {
   const prunes = [];
   for (const [key, value] of Object.entries(meta)) {
-    if (alreadyDeleting.has(key) || protectedSet.has(key) || activeSet.has(key)) continue;
+    if (alreadyDeleting.has(key) || protectedSet.has(key)) continue;
     if (!isPlainObject(value)) continue;
 
     const removableSubKeys = [];
@@ -197,10 +197,10 @@ function collectReimportableSubtreePrunes(meta, protectedSet, activeSet, already
   return prunes;
 }
 
-function collectLosslessMonsterCompactions(meta, protectedSet, activeSet, alreadyDeleting) {
+function collectLosslessMonsterCompactions(meta, protectedSet, alreadyDeleting) {
   const compactions = [];
   for (const [key, value] of Object.entries(meta)) {
-    if (alreadyDeleting.has(key) || protectedSet.has(key) || activeSet.has(key)) continue;
+    if (alreadyDeleting.has(key) || protectedSet.has(key)) continue;
     if (!isPlainObject(value)) continue;
 
     const { nextValue, removedFieldCount, affectedEntries } = compactUnusedMonsterMap(value);
@@ -232,10 +232,11 @@ function scanScope(scope, meta, { protectedKeys, activeKeys, retiredNamespaces, 
   const candidates = [];
   const seenKeys = new Set();
 
-  const addDeleteCandidate = (key, category, reason) => {
+  const addDeleteCandidate = (key, category, reason, { respectActive = true } = {}) => {
     if (seenKeys.has(key)) return;
     if (!Object.prototype.hasOwnProperty.call(safeMeta, key)) return;
-    if (protectedSet.has(key) || activeSet.has(key)) return;
+    if (protectedSet.has(key)) return;
+    if (respectActive && activeSet.has(key)) return;
     seenKeys.add(key);
     candidates.push({
       id: `${scope}:del:${key}`,
@@ -253,23 +254,23 @@ function scanScope(scope, meta, { protectedKeys, activeKeys, retiredNamespaces, 
   for (const [key, value] of Object.entries(safeMeta)) {
     const ns = extractNamespace(key);
     if (retiredSet.has(ns)) {
-      addDeleteCandidate(key, 'retired', '已标记为废弃扩展');
+      addDeleteCandidate(key, 'retired', '已标记为废弃扩展', { respectActive: false });
       continue;
     }
     if (supersededMap.has(ns)) {
-      addDeleteCandidate(key, 'superseded', supersededMap.get(ns));
+      addDeleteCandidate(key, 'superseded', supersededMap.get(ns), { respectActive: true });
       continue;
     }
     if (isStrictEmptyValue(value)) {
-      addDeleteCandidate(key, 'empty', '空壳键值（null / 空文本 / 空对象 / 空数组）');
+      addDeleteCandidate(key, 'empty', '空壳键值（null / 空文本 / 空对象 / 空数组）', { respectActive: true });
     }
   }
 
-  for (const item of collectCharacterCardSafeCleanup(safeMeta, protectedSet, activeSet)) {
-    addDeleteCandidate(item.key, item.category, item.reason);
+  for (const item of collectCharacterCardSafeCleanup(safeMeta, protectedSet)) {
+    addDeleteCandidate(item.key, item.category, item.reason, { respectActive: false });
   }
 
-  for (const prune of collectReimportableSubtreePrunes(safeMeta, protectedSet, activeSet, seenKeys)) {
+  for (const prune of collectReimportableSubtreePrunes(safeMeta, protectedSet, seenKeys)) {
     candidates.push({
       id: `${scope}:prune:${prune.key}`,
       scope,
@@ -284,7 +285,7 @@ function scanScope(scope, meta, { protectedKeys, activeKeys, retiredNamespaces, 
     });
   }
 
-  for (const compact of collectLosslessMonsterCompactions(safeMeta, protectedSet, activeSet, seenKeys)) {
+  for (const compact of collectLosslessMonsterCompactions(safeMeta, protectedSet, seenKeys)) {
     candidates.push({
       id: `${scope}:compact:${compact.key}`,
       scope,

@@ -1322,8 +1322,10 @@ dom.btnBackups.addEventListener('click', () => {
 });
 dom.quotaScene.addEventListener('click', () => switchTab('scene'));
 dom.quotaRoom.addEventListener('click', () => switchTab('room'));
-dom.btnSmartClean.addEventListener('click', () => {
-  if (state.ready && isGm() && !state.busy) openSmartCleanModal();
+dom.btnSmartClean.addEventListener('click', async () => {
+  if (!state.ready || !isGm() || state.busy) return;
+  await refreshAll(true);
+  if (isGm() && !state.busy) openSmartCleanModal();
 });
 dom.btnClearSelection.addEventListener('click', () => {
   if (state.activeTab === 'scene' || state.activeTab === 'room') {
