@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="./src/panel.css">
+  <title>16KB 管理器</title>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="22" height="22" fill="none">
+            <g stroke="currentColor" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M13 13.5 19 9.5v17M12.5 26.5h13"/>
+              <path d="M52.5 11.2c-2-1.4-4.3-1.7-6.5-1.7-5 0-8 3.7-8 9 0 5 3.2 8 8.2 8 5 0 7.8-2.7 7.8-6s-2.8-5.5-7.5-5.5c-4 0-7.3 1.8-8.3 4.5"/>
+              <path d="M12 37.5v17M25.5 37.5 14.5 46l11.5 8.5"/>
+              <path d="M38.5 37.5v17M38.5 37.5H47c3.8 0 6 1.8 6 4.2s-2.2 4.1-6 4.1h-8.5M38.5 45.8H48c3.8 0 6 1.8 6 4.4s-2.2 4.3-6 4.3h-9.5"/>
+            </g>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1>16KB 管理器</h1>
+          <p class="subtitle">通用元数据空间体检与安全清理</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="role-badge" class="pill pill-muted">连接中</span>
+        <button id="btn-refresh" class="icon-btn" type="button" title="刷新实时数据" aria-label="刷新实时数据">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16.5 10a6.5 6.5 0 1 1-1.7-4.4"/>
+            <path d="M16.5 3.8v3.6h-3.6"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <section class="quota-strip" aria-label="16KB 限额总览">
+      <button id="quota-scene" class="quota-card" type="button" data-scope="scene">
+        <div class="quota-head">
+          <span class="quota-label">场景 Scene</span>
+          <span id="quota-scene-pct" class="quota-pct tabular">—</span>
+        </div>
+        <div class="meter"><div id="quota-scene-bar" class="meter-fill"></div></div>
+        <div id="quota-scene-meta" class="quota-meta tabular">等待场景加载…</div>
+      </button>
+
+      <button id="quota-room" class="quota-card" type="button" data-scope="room">
+        <div class="quota-head">
+          <span class="quota-label">房间 Room</span>
+          <span id="quota-room-pct" class="quota-pct tabular">—</span>
+        </div>
+        <div class="meter"><div id="quota-room-bar" class="meter-fill"></div></div>
+        <div id="quota-room-meta" class="quota-meta tabular">读取中…</div>
+      </button>
+    </section>
+
+    <nav class="tabs" role="tablist" aria-label="功能分区">
+      <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="scene">场景</button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="room">房间</button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="items">图元</button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="backups">备份</button>
+    </nav>
+
+    <div id="notice" class="notice" hidden role="status"></div>
+
+    <main id="workspace" class="workspace">
+      <div class="empty-state">正在连接 Owlbear Rodeo 房间…</div>
+    </main>
+
+    <footer id="selection-bar" class="selection-bar" hidden>
+      <div class="selection-summary">
+        <div id="selection-count" class="selection-title tabular">已选 0 项</div>
+        <div id="selection-impact" class="selection-sub tabular">预计释放 0 B</div>
+      </div>
+      <div class="selection-actions">
+        <button id="btn-clear-selection" class="btn btn-ghost" type="button">取消</button>
+        <button id="btn-open-clean" class="btn btn-danger" type="button">安全清理</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Universal Modal Overlay (Confirm / Subtree Pruner / Item Detail / Snapshot Restore) -->
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <div id="modal-dialog" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <header class="modal-head">
+        <div class="modal-head-text">
+          <h2 id="modal-title">详情</h2>
+          <p id="modal-subtitle" class="modal-subtitle tabular"></p>
+        </div>
+        <button id="modal-close" class="icon-btn" type="button" aria-label="关闭弹窗">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15"/>
+          </svg>
+        </button>
+      </header>
+      <div id="modal-body" class="modal-body"></div>
+      <footer id="modal-foot" class="modal-foot"></footer>
+    </div>
+  </div>
+
+  <input id="import-file-input" type="file" accept=".json,application/json" hidden>
+  <script type="module" src="./src/panel.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "name": "16kb-manager",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "test": "node --test",
+    "check": "node scripts/check.js",
+    "build": "vite build && node scripts/prepare-manifest.js"
+  },
+  "dependencies": {
+    "@owlbear-rodeo/sdk": "3.1.0"
+  },
+  "devDependencies": {
+    "vite": "8.3.4"
+  },
+  "overrides": {
+    "uuid": "14.0.3"
+  }
+}
