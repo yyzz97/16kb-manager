@@ -13,8 +13,40 @@ function lockStorageKey(roomId, scope) {
   return `${STORAGE_PREFIX}:locks:${safeRoomKey(roomId)}:${scope}`;
 }
 
+function retiredStorageKey(roomId) {
+  return `${STORAGE_PREFIX}:retired:${safeRoomKey(roomId)}`;
+}
+
 function snapshotStorageKey(roomId) {
   return `${STORAGE_PREFIX}:snapshots:${safeRoomKey(roomId)}`;
+}
+
+export function readRetiredNamespaces(roomId, storage) {
+  try {
+    const raw = getStorage(storage).getItem(retiredStorageKey(roomId));
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter(item => typeof item === 'string' && item.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+export function writeRetiredNamespaces(roomId, namespaces, storage) {
+  const list = [...new Set(Array.from(namespaces || []).filter(n => typeof n === 'string' && n.length > 0))].sort();
+  try {
+    getStorage(storage).setItem(retiredStorageKey(roomId), JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return new Set(list);
+}
+
+export function toggleRetiredNamespace(roomId, namespace, storage) {
+  const next = readRetiredNamespaces(roomId, storage);
+  if (next.has(namespace)) next.delete(namespace);
+  else next.add(namespace);
+  return writeRetiredNamespaces(roomId, next, storage);
 }
 
 export function readProtectedKeys(roomId, scope, storage) {

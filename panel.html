@@ -22,7 +22,7 @@
         </span>
         <div class="brand-text">
           <h1>16KB 管理器</h1>
-          <p class="subtitle">通用元数据空间体检与安全清理</p>
+          <p class="subtitle">通用元数据空间体检与一键安全清理</p>
         </div>
       </div>
       <div class="topbar-actions">
@@ -56,10 +56,19 @@
       </button>
     </section>
 
+    <section class="smart-strip" aria-label="一键智能清理">
+      <button id="btn-smart-clean" class="smart-btn" type="button" disabled>
+        <span class="smart-btn-left">
+          <span class="smart-dot" id="smart-dot" aria-hidden="true"></span>
+          <span id="smart-btn-title" class="smart-btn-title">一键智能清理</span>
+        </span>
+        <span id="smart-btn-meta" class="smart-btn-meta tabular">扫描中…</span>
+      </button>
+    </section>
+
     <nav class="tabs" role="tablist" aria-label="功能分区">
       <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="scene">场景</button>
       <button class="tab" type="button" role="tab" aria-selected="false" data-tab="room">房间</button>
-      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="items">图元</button>
       <button class="tab" type="button" role="tab" aria-selected="false" data-tab="backups">备份</button>
     </nav>
 
@@ -81,7 +90,6 @@
     </footer>
   </div>
 
-  <!-- Universal Modal Overlay (Confirm / Subtree Pruner / Item Detail / Snapshot Restore) -->
   <div id="modal-backdrop" class="modal-backdrop" hidden>
     <div id="modal-dialog" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <header class="modal-head">

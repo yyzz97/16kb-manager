@@ -292,6 +292,11 @@ html, body {
   color: var(--text-muted);
 }
 
+.tag-retired {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
 .tag-authored {
   background: var(--warn-bg);
   color: var(--warn);
@@ -384,10 +389,93 @@ html, body {
   text-overflow: ellipsis;
 }
 
+/* Smart One-Click Clean Strip */
+.smart-strip {
+  padding: 0 12px 8px;
+  flex-shrink: 0;
+}
+
+.smart-btn {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: var(--radius-mid);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  transition-property: background-color, border-color, transform, opacity;
+  transition-duration: 140ms;
+  transition-timing-function: ease-out;
+}
+
+.smart-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.smart-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.smart-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.smart-btn[data-has-items="true"] {
+  background: var(--accent-bg);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.smart-btn[data-has-items="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 22%, var(--surface));
+}
+
+.smart-btn-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.smart-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--ok);
+  flex-shrink: 0;
+}
+
+.smart-btn[data-has-items="true"] .smart-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.smart-btn-title {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.smart-btn-meta {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.smart-btn[data-has-items="true"] .smart-btn-meta {
+  color: var(--accent);
+}
+
 /* Tabs */
 .tabs {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 4px;
   padding: 0 12px 8px;
   border-bottom: 1px solid var(--border);

@@ -1,9 +1,8 @@
 import OBR from '@owlbear-rodeo/sdk';
-import { LIMIT_BYTES, ACTIVITY_CHANNEL, WRITE_BACK_CHECK_MS } from './constants.js';
+import { ACTIVITY_CHANNEL, WRITE_BACK_CHECK_MS } from './constants.js';
 import {
   analyzeMetadata,
   analyzeSubtree,
-  analyzeItemsMetadata,
   simulateCleanup,
   formatBytes,
   formatPercent,
@@ -13,6 +12,8 @@ import {
 import {
   readProtectedKeys,
   toggleProtectedKey,
+  readRetiredNamespaces,
+  toggleRetiredNamespace,
   listSnapshots,
   saveSnapshot,
   deleteSnapshot,
@@ -22,9 +23,11 @@ import {
 import {
   executeMetadataCleanup,
   restoreMetadataFromSnapshot,
-  executeItemsMetadataCleanup,
-  restoreItemsFromSnapshot,
 } from './cleaner.js';
+import {
+  buildSmartCleanPlan,
+  evaluateSmartCleanSelection,
+} from './smart-clean.js';
 
 const dom = {
   roleBadge: document.querySelector('#role-badge'),
@@ -37,6 +40,9 @@ const dom = {
   quotaRoomPct: document.querySelector('#quota-room-pct'),
   quotaRoomBar: document.querySelector('#quota-room-bar'),
   quotaRoomMeta: document.querySelector('#quota-room-meta'),
+  btnSmartClean: document.querySelector('#btn-smart-clean'),
+  smartBtnTitle: document.querySelector('#smart-btn-title'),
+  smartBtnMeta: document.querySelector('#smart-btn-meta'),
   tabs: [...document.querySelectorAll('.tab')],
   notice: document.querySelector('#notice'),
   workspace: document.querySelector('#workspace'),
@@ -60,17 +66,14 @@ const state = {
   roomId: 'default',
   role: 'PLAYER',
   sceneReady: false,
-  activeTab: 'scene', // 'scene' | 'room' | 'items' | 'backups'
-  itemsSubTab: 'namespaces', // 'namespaces' | 'heavy'
-  itemsSelectedOnly: false,
+  activeTab: 'scene', // 'scene' | 'room' | 'backups'
   search: '',
   filter: 'all', // 'all' | 'large' | 'empty' | 'active' | 'locked'
   sceneMeta: {},
   roomMeta: {},
-  items: [],
-  selectedItemIds: [],
   activeKeys: { scene: new Set(), room: new Set() },
   protectedKeys: { scene: new Set(), room: new Set() },
+  retiredNamespaces: new Set(),
   selectedKeys: { scene: new Set(), room: new Set() },
   collapsedGroups: { scene: new Set(), room: new Set() },
   notice: null,
@@ -184,6 +187,17 @@ function closeModal() {
   dom.modalFoot.replaceChildren();
 }
 
+function currentSmartPlan() {
+  return buildSmartCleanPlan({
+    sceneReady: state.sceneReady,
+    sceneMeta: state.sceneMeta,
+    roomMeta: state.roomMeta,
+    protectedKeys: state.protectedKeys,
+    activeKeys: state.activeKeys,
+    retiredNamespaces: state.retiredNamespaces,
+  });
+}
+
 function renderTopbarAndQuota() {
   dom.roleBadge.textContent = !state.ready ? '连接中' : isGm() ? 'GM 房主' : '玩家只读';
   dom.roleBadge.className = `pill ${!state.ready ? 'pill-muted' : isGm() ? 'pill-gm' : 'pill-readonly'}`;
@@ -220,6 +234,25 @@ function renderTopbarAndQuota() {
 
   dom.quotaScene.classList.toggle('active', state.activeTab === 'scene');
   dom.quotaRoom.classList.toggle('active', state.activeTab === 'room');
+
+  // Smart one-click clean button state
+  if (!state.ready) {
+    dom.btnSmartClean.disabled = true;
+    dom.btnSmartClean.dataset.hasItems = 'false';
+    dom.smartBtnMeta.textContent = '连接中…';
+  } else if (!isGm()) {
+    dom.btnSmartClean.disabled = true;
+    dom.btnSmartClean.dataset.hasItems = 'false';
+    dom.smartBtnMeta.textContent = '仅房主可用';
+  } else {
+    const plan = currentSmartPlan();
+    const count = plan.candidates.length;
+    dom.btnSmartClean.disabled = state.busy;
+    dom.btnSmartClean.dataset.hasItems = String(count > 0);
+    dom.smartBtnMeta.textContent = count > 0
+      ? `发现 ${count} 项 · 可释放 ${formatBytes(plan.impact.totalSavedBytes)}`
+      : '空间整洁 · 点击查看大项';
+  }
 
   for (const tabBtn of dom.tabs) {
     const active = tabBtn.dataset.tab === state.activeTab;
@@ -275,7 +308,6 @@ function renderScopeWorkspace(scope) {
     protectedKeys: state.protectedKeys[scope],
   });
 
-  // Drop stale selections
   for (const k of [...state.selectedKeys[scope]]) {
     if (!Object.prototype.hasOwnProperty.call(meta, k) || state.protectedKeys[scope].has(k)) {
       state.selectedKeys[scope].delete(k);
@@ -291,7 +323,6 @@ function renderScopeWorkspace(scope) {
     }));
   }
 
-  // Search + filter toolbar
   const filters = [
     ['all', `全部 (${analysis.keyCount})`],
     ['large', '超大 (>2KB)'],
@@ -352,6 +383,7 @@ function renderScopeWorkspace(scope) {
       const selectableInGroup = group.keys.filter(k => !k.isProtected);
       const allSelected = selectableInGroup.length > 0
         && selectableInGroup.every(k => state.selectedKeys[scope].has(k.key));
+      const isRetired = state.retiredNamespaces.has(group.namespace);
 
       const groupCard = el('section', { className: `group-card ${collapsed ? 'collapsed' : ''}` }, [
         el('div', { className: 'group-head' }, [
@@ -372,12 +404,22 @@ function renderScopeWorkspace(scope) {
               el('div', { className: 'group-title', text: group.label }),
               el('div', {
                 className: 'group-sub tabular',
-                text: `${group.known ? `${group.namespace} · ` : ''}${group.keys.length} 键 · 占 ${formatPercent(group.totalBytes)}`,
+                text: `${group.known ? `${group.namespace} · ` : ''}${group.keys.length} 键 · 占 ${formatPercent(group.totalBytes)}${isRetired ? ' · 已标废弃' : ''}`,
               }),
             ]),
           ]),
           el('div', { className: 'group-right' }, [
             el('span', { className: 'group-size tabular', text: formatBytes(group.totalBytes) }),
+            isGm() && el('button', {
+              type: 'button',
+              className: `btn btn-sm ${isRetired ? 'btn-danger-soft' : 'btn-ghost'}`,
+              text: isRetired ? '已废弃' : '标废弃',
+              title: isRetired ? '取消废弃标记' : '标记为已卸载旧扩展，以后「一键智能清理」会自动勾选清理',
+              onClick: () => {
+                state.retiredNamespaces = toggleRetiredNamespace(state.roomId, group.namespace);
+                renderAll();
+              },
+            }),
             isGm() && selectableInGroup.length > 0 && el('button', {
               type: 'button',
               className: 'btn btn-sm btn-ghost',
@@ -417,6 +459,7 @@ function renderScopeWorkspace(scope) {
                 el('div', { className: 'key-preview', text: `${entry.valueType} · ${entry.preview}` }),
                 el('div', { className: 'key-meta-row' }, [
                   el('div', { className: 'tag-list' }, [
+                    isRetired && el('span', { className: 'tag tag-retired', text: '已废弃' }),
                     entry.huge && el('span', { className: 'tag tag-huge', text: '超大' }),
                     entry.isActive && el('span', { className: 'tag tag-active', text: '活跃' }),
                     entry.isFalseValue && el('span', { className: 'tag tag-warn', text: 'false' }),
@@ -456,6 +499,221 @@ function renderScopeWorkspace(scope) {
   dom.workspace.replaceChildren(...nodes);
 }
 
+function openSmartCleanModal() {
+  const plan = currentSmartPlan();
+  const working = plan.candidates.map(item => ({ ...item }));
+
+  const renderModal = () => {
+    const bodyNodes = [];
+
+    if (working.length === 0) {
+      bodyNodes.push(el('div', {
+        className: 'simple-card',
+      }, [
+        el('div', { className: 'simple-card-title', text: '当前未发现可自动安全清理的垃圾项' }),
+        el('div', {
+          className: 'simple-card-sub',
+          text: '为防止误删，自动清理仅针对：空壳键值、已标记的废弃扩展、被替换的旧扩展残留、无引用孤立封条与可重导词库缓存（且自动跳过已加锁和活跃键）。',
+        }),
+      ]));
+
+      if (plan.topHeavy.length > 0) {
+        bodyNodes.push(el('div', { className: 'simple-card-sub', text: '当前占用最大的条目（可点开子树精细裁剪，或在列表点「标废弃」供下次自动清理）：' }));
+        bodyNodes.push(el('div', { className: 'check-list' }, plan.topHeavy.map(item => el('div', { className: 'check-row' }, [
+          el('div', { className: 'key-main' }, [
+            el('div', { className: 'key-top' }, [
+              el('span', { className: 'key-name', text: item.key }),
+              el('span', { className: 'key-bytes tabular', text: formatBytes(item.bytes) }),
+            ]),
+            el('div', { className: 'key-meta-row' }, [
+              el('span', { className: 'pill pill-muted', text: item.scope === 'scene' ? '场景' : '房间' }),
+              el('button', {
+                type: 'button',
+                className: 'btn btn-sm btn-ghost',
+                text: item.canPrune ? '展开子树裁剪' : '查看',
+                onClick: () => {
+                  closeModal();
+                  openSubtreeModal(item.scope, item.key);
+                },
+              }),
+            ]),
+          ]),
+        ]))));
+      }
+
+      openModal({
+        title: '一键智能清理',
+        subtitle: '场景与房间实时体检完成',
+        bodyNodes,
+        footNodes: [
+          el('span', { className: 'simple-card-sub', text: `已记住 ${state.retiredNamespaces.size} 个废弃扩展` }),
+          el('button', { type: 'button', className: 'btn btn-primary', text: '知道了', onClick: closeModal }),
+        ],
+      });
+      return;
+    }
+
+    const impact = evaluateSmartCleanSelection(working, {
+      sceneReady: state.sceneReady,
+      sceneMeta: state.sceneMeta,
+      roomMeta: state.roomMeta,
+    });
+
+    bodyNodes.push(el('div', { className: 'impact-box tabular' }, [
+      el('div', {}, [
+        el('div', { className: 'impact-label', text: '场景释放后' }),
+        el('div', {
+          className: 'impact-val',
+          text: impact.sceneSim ? `${formatBytes(impact.sceneSim.afterBytes)} (${formatPercent(impact.sceneSim.afterBytes)})` : '未打开',
+        }),
+      ]),
+      el('div', {}, [
+        el('div', { className: 'impact-label', text: '合计预计释放' }),
+        el('div', { className: 'impact-val', style: 'color:var(--ok)', text: `-${formatBytes(impact.totalSavedBytes)}` }),
+      ]),
+      el('div', {}, [
+        el('div', { className: 'impact-label', text: '房间释放后' }),
+        el('div', {
+          className: 'impact-val',
+          text: `${formatBytes(impact.roomSim.afterBytes)} (${formatPercent(impact.roomSim.afterBytes)})`,
+        }),
+      ]),
+    ]));
+
+    bodyNodes.push(el('div', { className: 'simple-card-sub', text: '以下条目已按安全规则自动勾选（执行前会自动保存本地快照，支持一键撤销）：' }));
+
+    bodyNodes.push(el('div', { className: 'check-list' }, working.map(item => el('label', { className: 'check-row' }, [
+      el('input', {
+        className: 'key-check',
+        type: 'checkbox',
+        checked: item.checked,
+        onChange: e => {
+          item.checked = e.target.checked;
+          renderModal();
+        },
+      }),
+      el('div', { className: 'key-main' }, [
+        el('div', { className: 'key-top' }, [
+          el('span', { className: 'key-name', text: item.key }),
+          el('span', { className: 'key-bytes tabular', text: formatBytes(item.bytes) }),
+        ]),
+        el('div', { className: 'key-meta-row' }, [
+          el('div', { className: 'tag-list' }, [
+            el('span', { className: 'pill pill-muted', text: item.scope === 'scene' ? '场景' : '房间' }),
+            el('span', { className: 'tag tag-active', text: item.action === 'prune' ? '子树裁剪' : '删除键' }),
+          ]),
+        ]),
+        el('div', { className: 'simple-card-sub', style: 'margin-top:3px', text: item.reason }),
+      ]),
+    ]))));
+
+    openModal({
+      title: '一键智能清理',
+      subtitle: `共扫描出 ${working.length} 项可安全清理条目`,
+      bodyNodes,
+      footNodes: [
+        el('button', { type: 'button', className: 'btn btn-ghost', text: '取消', onClick: closeModal }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-danger',
+          disabled: impact.selectedCount === 0 || state.busy,
+          text: impact.selectedCount > 0 ? `立即一键清理 (-${formatBytes(impact.totalSavedBytes)})` : '请至少勾选 1 项',
+          onClick: async () => {
+            closeModal();
+            await runSmartClean(impact);
+          },
+        }),
+      ],
+    });
+  };
+
+  renderModal();
+}
+
+async function runSmartClean(impact) {
+  state.busy = true;
+  setNotice('warn', '正在自动备份并执行一键智能清理（含 2 秒防写回检测）…');
+  renderAll();
+
+  const undoSnapshots = [];
+  let totalSaved = 0;
+  const writtenBackAll = [];
+
+  try {
+    const hasSceneOps = state.sceneReady
+      && (impact.sceneOps.deleteKeys.length > 0 || Object.keys(impact.sceneOps.pruneMap).length > 0);
+    const hasRoomOps = impact.roomOps.deleteKeys.length > 0 || Object.keys(impact.roomOps.pruneMap).length > 0;
+
+    if (hasSceneOps) {
+      const res = await executeMetadataCleanup(OBR, {
+        scope: 'scene',
+        deleteKeys: impact.sceneOps.deleteKeys,
+        pruneMap: impact.sceneOps.pruneMap,
+        roomId: state.roomId,
+        label: '一键智能清理前备份（场景）',
+        waitMs: hasRoomOps ? 0 : WRITE_BACK_CHECK_MS,
+      });
+      if (res.snapshot) undoSnapshots.push(res.snapshot);
+      totalSaved += res.savedBytes;
+      writtenBackAll.push(...res.writtenBackKeys);
+    }
+
+    if (hasRoomOps) {
+      const res = await executeMetadataCleanup(OBR, {
+        scope: 'room',
+        deleteKeys: impact.roomOps.deleteKeys,
+        pruneMap: impact.roomOps.pruneMap,
+        roomId: state.roomId,
+        label: '一键智能清理前备份（房间）',
+        waitMs: WRITE_BACK_CHECK_MS,
+      });
+      if (res.snapshot) undoSnapshots.push(res.snapshot);
+      totalSaved += res.savedBytes;
+      writtenBackAll.push(...res.writtenBackKeys);
+    }
+
+    // Re-check scene write-back if both scene and room ran
+    if (hasSceneOps && hasRoomOps && impact.sceneOps.deleteKeys.length > 0) {
+      const freshScene = (await OBR.scene.getMetadata()) || {};
+      for (const k of impact.sceneOps.deleteKeys) {
+        if (Object.prototype.hasOwnProperty.call(freshScene, k) && freshScene[k] !== undefined && !writtenBackAll.includes(k)) {
+          writtenBackAll.push(k);
+        }
+      }
+    }
+
+    state.selectedKeys.scene.clear();
+    state.selectedKeys.room.clear();
+
+    const actions = undoSnapshots.length > 0
+      ? [{
+          label: '一键撤销',
+          kind: 'btn-primary',
+          onClick: async () => {
+            for (const snap of undoSnapshots) {
+              await runRestoreSnapshot(snap, { exact: true });
+            }
+          },
+        }]
+      : [];
+
+    if (writtenBackAll.length > 0) {
+      setNotice(
+        'warn',
+        `一键清理完成（释放 ${formatBytes(totalSaved)}），但以下键在 2 秒内被活跃扩展写回：${writtenBackAll.join('、')}。请先停用对应扩展再清理。`,
+        actions,
+      );
+    } else {
+      setNotice('ok', `一键智能清理完成！共释放 ${formatBytes(totalSaved)}，2 秒内无扩展写回。`, actions);
+    }
+  } catch (error) {
+    setNotice('danger', `一键清理失败：${error?.message || String(error)}`);
+  } finally {
+    state.busy = false;
+    await refreshAll(true);
+  }
+}
+
 function openSubtreeModal(scope, key) {
   const meta = scope === 'scene' ? state.sceneMeta : state.roomMeta;
   if (!Object.prototype.hasOwnProperty.call(meta, key)) return;
@@ -470,7 +728,6 @@ function openSubtreeModal(scope, key) {
     const bodyNodes = [];
     const totalKeyBytes = entryBytes(key, value);
 
-    // View switch + search
     bodyNodes.push(el('div', { className: 'toolbar-row' }, [
       subtree.entries.length > 0 && el('button', {
         type: 'button',
@@ -711,22 +968,17 @@ async function runRestoreSnapshot(snapshot, { keys = null, exact = false } = {})
   setNotice('warn', '正在还原快照…');
   renderAll();
   try {
-    if (snapshot.scope === 'items') {
-      const res = await restoreItemsFromSnapshot(OBR, { snapshotData: snapshot.data });
-      setNotice('ok', `已还原 ${res.restoredItemCount} 个图元的元数据。`);
-    } else {
-      const res = await restoreMetadataFromSnapshot(OBR, {
-        scope: snapshot.scope,
-        snapshotData: snapshot.data,
-        keys,
-        exact,
-        roomId: state.roomId,
-      });
-      setNotice(
-        'ok',
-        `已还原 ${res.restoredKeys.length} 个键到${snapshot.scope === 'scene' ? '场景' : '房间'}，当前占用 ${formatBytes(res.afterBytes)} (${formatPercent(res.afterBytes)})。`,
-      );
-    }
+    const res = await restoreMetadataFromSnapshot(OBR, {
+      scope: snapshot.scope,
+      snapshotData: snapshot.data,
+      keys,
+      exact,
+      roomId: state.roomId,
+    });
+    setNotice(
+      'ok',
+      `已还原 ${res.restoredKeys.length} 个键到${snapshot.scope === 'scene' ? '场景' : '房间'}，当前占用 ${formatBytes(res.afterBytes)} (${formatPercent(res.afterBytes)})。`,
+    );
   } catch (error) {
     setNotice('danger', `还原失败：${error?.message || String(error)}`);
   } finally {
@@ -735,223 +987,8 @@ async function runRestoreSnapshot(snapshot, { keys = null, exact = false } = {})
   }
 }
 
-function renderItemsWorkspace() {
-  if (!state.sceneReady) {
-    dom.workspace.replaceChildren(
-      el('div', { className: 'empty-state', text: '当前尚未打开场景。进入场景后可扫描全部图元的 16 KB 元数据占用。' }),
-    );
-    return;
-  }
-
-  const report = analyzeItemsMetadata(state.items, { selectedIds: state.selectedItemIds });
-  const nodes = [];
-
-  nodes.push(el('div', { className: 'toolbar' }, [
-    el('div', { className: 'simple-card-sub tabular', text: `场景共 ${report.totalItems} 个图元 · ${report.itemsWithMetadata} 个含元数据 · 最重单图元 ${formatBytes(report.maxItemBytes)} / 16 KB` }),
-    el('div', { className: 'chip-row' }, [
-      el('button', {
-        type: 'button',
-        className: `chip ${state.itemsSubTab === 'namespaces' ? 'active' : ''}`,
-        text: `按扩展批量清理 (${report.namespaces.length})`,
-        onClick: () => { state.itemsSubTab = 'namespaces'; renderWorkspace(); },
-      }),
-      el('button', {
-        type: 'button',
-        className: `chip ${state.itemsSubTab === 'heavy' ? 'active' : ''}`,
-        text: `最重图元排行 (${report.heavyItems.length})`,
-        onClick: () => { state.itemsSubTab = 'heavy'; renderWorkspace(); },
-      }),
-      state.itemsSubTab === 'heavy' && el('button', {
-        type: 'button',
-        className: `chip ${state.itemsSelectedOnly ? 'active' : ''}`,
-        text: `仅看已选中 (${state.selectedItemIds.length})`,
-        onClick: () => { state.itemsSelectedOnly = !state.itemsSelectedOnly; renderWorkspace(); },
-      }),
-    ]),
-  ]));
-
-  if (state.itemsSubTab === 'namespaces') {
-    if (report.namespaces.length === 0) {
-      nodes.push(el('div', { className: 'empty-state', text: '当前场景所有图元均未写入扩展元数据。' }));
-    } else {
-      nodes.push(el('div', { className: 'card-stack' }, report.namespaces.map(ns => el('div', { className: 'simple-card' }, [
-        el('div', { className: 'simple-card-head' }, [
-          el('div', { className: 'group-title-wrap' }, [
-            el('div', { className: 'simple-card-title', text: ns.label }),
-            el('div', {
-              className: 'simple-card-sub tabular',
-              text: `${ns.known ? `${ns.namespace} · ` : ''}${ns.itemCount} 个图元 · ${ns.entryCount} 条键值`,
-            }),
-          ]),
-          el('span', { className: 'group-size tabular', text: formatBytes(ns.totalBytes) }),
-        ]),
-        el('div', { className: 'simple-card-sub', text: `包含键：${ns.keys.slice(0, 4).join(', ')}${ns.keys.length > 4 ? ` 等 ${ns.keys.length} 个` : ''}` }),
-        isGm() && el('div', { className: 'simple-card-actions' }, [
-          el('button', {
-            type: 'button',
-            className: 'btn btn-sm btn-danger-soft',
-            disabled: state.busy,
-            text: `批量清理全部 ${ns.itemCount} 个图元`,
-            onClick: () => openItemNamespaceCleanConfirm(ns),
-          }),
-        ]),
-      ]))));
-    }
-  } else {
-    const list = (state.itemsSelectedOnly ? report.heavyItems.filter(i => i.isSelected) : report.heavyItems).slice(0, 40);
-    if (list.length === 0) {
-      nodes.push(el('div', {
-        className: 'empty-state',
-        text: state.itemsSelectedOnly ? '当前未选中任何图元。请在画布上选中图元后点右上角刷新。' : '当前没有含元数据的图元。',
-      }));
-    } else {
-      nodes.push(el('div', { className: 'card-stack' }, list.map(item => el('div', { className: 'simple-card' }, [
-        el('div', { className: 'simple-card-head' }, [
-          el('div', { className: 'group-title-wrap' }, [
-            el('div', { className: 'simple-card-title', text: item.name }),
-            el('div', { className: 'simple-card-sub tabular', text: `${item.layer || item.type} · ${item.keyCount} 键 · ${formatPercent(item.bytes)}` }),
-          ]),
-          el('span', { className: 'group-size tabular', text: formatBytes(item.bytes) }),
-        ]),
-        el('div', { className: 'meter' }, [
-          el('div', {
-            className: 'meter-fill',
-            dataset: { level: item.level },
-            style: `width:${Math.min(100, item.ratio * 100)}%`,
-          }),
-        ]),
-        el('div', { className: 'simple-card-actions' }, [
-          item.isSelected && el('span', { className: 'tag tag-active', text: '画布已选中' }),
-          el('button', {
-            type: 'button',
-            className: 'btn btn-sm btn-ghost',
-            text: isGm() ? '查看/清理该图元' : '查看元数据',
-            onClick: () => openSingleItemModal(item),
-          }),
-        ]),
-      ]))));
-    }
-  }
-
-  dom.workspace.replaceChildren(...nodes);
-}
-
-function openItemNamespaceCleanConfirm(ns) {
-  openModal({
-    title: '批量清理图元扩展残留',
-    subtitle: `${ns.label} · 涉及 ${ns.itemCount} 个图元`,
-    bodyNodes: [
-      el('div', {
-        className: 'warn-callout',
-        text: `将从当前场景的 ${ns.itemCount} 个图元中移除命名空间 ${ns.namespace} 下的全部元数据键（共 ${ns.entryCount} 条，累计约 ${formatBytes(ns.totalBytes)}）。仅建议对已卸载或不再使用的扩展执行此操作。`,
-      }),
-      el('div', { className: 'simple-card-sub', text: '执行前会自动在本地保存这些图元的元数据快照，可随时在「备份」页一键还原。' }),
-      el('pre', { className: 'code-box', text: ns.keys.join('\n') }),
-    ],
-    footNodes: [
-      el('button', { type: 'button', className: 'btn btn-ghost', text: '取消', onClick: closeModal }),
-      el('button', {
-        type: 'button',
-        className: 'btn btn-danger',
-        text: `确认批量清理 (${ns.itemCount} 个图元)`,
-        onClick: async () => {
-          closeModal();
-          state.busy = true;
-          renderAll();
-          try {
-            const res = await executeItemsMetadataCleanup(OBR, {
-              namespace: ns.namespace,
-              roomId: state.roomId,
-            });
-            const actions = res.snapshot
-              ? [{ label: '一键撤销', kind: 'btn-primary', onClick: () => runRestoreSnapshot(res.snapshot) }]
-              : [];
-            setNotice('ok', `已清理 ${res.affectedItemCount} 个图元的 ${res.removedEntriesCount} 条键值（累计释放 ${formatBytes(res.savedBytes)}）。`, actions);
-          } catch (error) {
-            setNotice('danger', `图元清理失败：${error?.message || String(error)}`);
-          } finally {
-            state.busy = false;
-            await refreshAll(true);
-          }
-        },
-      }),
-    ],
-  });
-}
-
-function openSingleItemModal(item) {
-  const keys = Object.keys(item.metadata).sort((a, b) => entryBytes(b, item.metadata[b]) - entryBytes(a, item.metadata[a]));
-  const selected = new Set();
-
-  const renderModal = () => {
-    const bodyNodes = [
-      el('div', { className: 'check-list' }, keys.map(k => {
-        const kBytes = entryBytes(k, item.metadata[k]);
-        return el('label', { className: 'check-row' }, [
-          isGm() && el('input', {
-            className: 'key-check',
-            type: 'checkbox',
-            checked: selected.has(k),
-            onChange: e => {
-              if (e.target.checked) selected.add(k);
-              else selected.delete(k);
-              renderModal();
-            },
-          }),
-          el('div', { className: 'key-main' }, [
-            el('div', { className: 'key-top' }, [
-              el('span', { className: 'key-name', text: k }),
-              el('span', { className: 'key-bytes tabular', text: formatBytes(kBytes) }),
-            ]),
-            el('pre', { className: 'code-box', style: 'margin-top:4px;max-height:110px', text: JSON.stringify(item.metadata[k], null, 2) }),
-          ]),
-        ]);
-      })),
-    ];
-
-    openModal({
-      title: item.name,
-      subtitle: `item.metadata · ${formatBytes(item.bytes)} / 16 KB (${formatPercent(item.bytes)})`,
-      bodyNodes,
-      footNodes: [
-        el('button', { type: 'button', className: 'btn btn-ghost', text: '关闭', onClick: closeModal }),
-        isGm() && el('button', {
-          type: 'button',
-          className: 'btn btn-danger',
-          disabled: selected.size === 0 || state.busy,
-          text: selected.size > 0 ? `移除所选 ${selected.size} 键` : '请先勾选要移除的键',
-          onClick: async () => {
-            closeModal();
-            state.busy = true;
-            renderAll();
-            try {
-              const res = await executeItemsMetadataCleanup(OBR, {
-                keys: [...selected],
-                itemIds: [item.id],
-                roomId: state.roomId,
-                label: `清理图元「${item.name}」前备份`,
-              });
-              const actions = res.snapshot
-                ? [{ label: '一键撤销', kind: 'btn-primary', onClick: () => runRestoreSnapshot(res.snapshot) }]
-                : [];
-              setNotice('ok', `已从「${item.name}」移除 ${res.removedEntriesCount} 个键（释放 ${formatBytes(res.savedBytes)}）。`, actions);
-            } catch (error) {
-              setNotice('danger', `清理失败：${error?.message || String(error)}`);
-            } finally {
-              state.busy = false;
-              await refreshAll(true);
-            }
-          },
-        }),
-      ],
-    });
-  };
-
-  renderModal();
-}
-
 function renderBackupsWorkspace() {
-  const snapshots = listSnapshots(state.roomId);
+  const snapshots = listSnapshots(state.roomId).filter(s => s.scope === 'scene' || s.scope === 'room');
   const nodes = [];
 
   nodes.push(el('div', { className: 'simple-card' }, [
@@ -992,6 +1029,26 @@ function renderBackupsWorkspace() {
     ]),
   ]));
 
+  // Retired extensions list (feeds One-Click Smart Clean across all scenes!)
+  const retiredList = [...state.retiredNamespaces];
+  nodes.push(el('div', { className: 'simple-card' }, [
+    el('div', { className: 'simple-card-title', text: `已标记的废弃扩展 (${retiredList.length})` }),
+    el('div', {
+      className: 'simple-card-sub',
+      text: '在场景或房间列表中对已卸载旧扩展点「标废弃」后，每次切到老场景点「一键智能清理」都会自动帮你扫清它的残留。',
+    }),
+    retiredList.length > 0 && el('div', { className: 'chip-row' }, retiredList.map(ns => el('button', {
+      type: 'button',
+      className: 'chip active',
+      text: `${ns} ×`,
+      title: '点击移出废弃扩展名单',
+      onClick: () => {
+        state.retiredNamespaces = toggleRetiredNamespace(state.roomId, ns);
+        renderAll();
+      },
+    }))),
+  ]));
+
   if (snapshots.length === 0) {
     nodes.push(el('div', {
       className: 'empty-state',
@@ -999,7 +1056,7 @@ function renderBackupsWorkspace() {
     }));
   } else {
     nodes.push(el('div', { className: 'card-stack' }, snapshots.map(snap => {
-      const scopeName = snap.scope === 'scene' ? '场景' : snap.scope === 'room' ? '房间' : '图元';
+      const scopeName = snap.scope === 'scene' ? '场景' : '房间';
       return el('div', { className: 'simple-card' }, [
         el('div', { className: 'simple-card-head' }, [
           el('div', { className: 'group-title-wrap' }, [
@@ -1012,7 +1069,7 @@ function renderBackupsWorkspace() {
           el('span', { className: 'pill pill-muted', text: scopeName }),
         ]),
         el('div', { className: 'simple-card-actions' }, [
-          isGm() && snap.scope !== 'items' && el('button', {
+          isGm() && el('button', {
             type: 'button',
             className: 'btn btn-sm btn-primary',
             disabled: state.busy || (snap.scope === 'scene' && !state.sceneReady),
@@ -1022,8 +1079,8 @@ function renderBackupsWorkspace() {
           isGm() && el('button', {
             type: 'button',
             className: 'btn btn-sm btn-ghost',
-            disabled: state.busy || (snap.scope !== 'room' && !state.sceneReady),
-            text: snap.scope === 'items' ? '还原图元' : '合并还原全部',
+            disabled: state.busy || (snap.scope === 'scene' && !state.sceneReady),
+            text: '合并还原全部',
             onClick: () => runRestoreSnapshot(snap, { exact: false }),
           }),
           el('button', {
@@ -1144,7 +1201,6 @@ function renderWorkspace() {
   }
   if (state.activeTab === 'scene') renderScopeWorkspace('scene');
   else if (state.activeTab === 'room') renderScopeWorkspace('room');
-  else if (state.activeTab === 'items') renderItemsWorkspace();
   else renderBackupsWorkspace();
 }
 
@@ -1158,28 +1214,15 @@ function renderAll() {
 async function refreshAll(silent = false) {
   if (!state.ready) return;
   try {
-    const [role, ready, roomMeta, selection] = await Promise.all([
+    const [role, ready, roomMeta] = await Promise.all([
       OBR.player.getRole(),
       OBR.scene.isReady(),
       OBR.room.getMetadata(),
-      OBR.player.getSelection().catch(() => []),
     ]);
     state.role = role;
     state.sceneReady = ready;
     state.roomMeta = roomMeta || {};
-    state.selectedItemIds = Array.isArray(selection) ? selection : [];
-
-    if (ready) {
-      const [sceneMeta, items] = await Promise.all([
-        OBR.scene.getMetadata(),
-        OBR.scene.items.getItems(),
-      ]);
-      state.sceneMeta = sceneMeta || {};
-      state.items = Array.isArray(items) ? items : [];
-    } else {
-      state.sceneMeta = {};
-      state.items = [];
-    }
+    state.sceneMeta = ready ? ((await OBR.scene.getMetadata()) || {}) : {};
     if (!silent) clearNotice();
   } catch (error) {
     setNotice('danger', `读取房间数据失败：${error?.message || String(error)}`);
@@ -1194,10 +1237,12 @@ function switchTab(tab) {
   renderAll();
 }
 
-// Wire static DOM listeners
 dom.btnRefresh.addEventListener('click', () => { void refreshAll(false); });
 dom.quotaScene.addEventListener('click', () => switchTab('scene'));
 dom.quotaRoom.addEventListener('click', () => switchTab('room'));
+dom.btnSmartClean.addEventListener('click', () => {
+  if (state.ready && isGm() && !state.busy) openSmartCleanModal();
+});
 for (const btn of dom.tabs) {
   btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 }
@@ -1226,7 +1271,7 @@ dom.importFileInput.addEventListener('change', async () => {
     const raw = await file.text();
     const imported = parseImportPayload(raw);
     openCherryPickRestoreModal(
-      { scope: imported.scope, label: file.name, data: imported.data },
+      { scope: imported.scope === 'scene' || imported.scope === 'room' ? imported.scope : null, label: file.name, data: imported.data },
       { allowScopeChoice: true },
     );
   } catch (error) {
@@ -1234,12 +1279,12 @@ dom.importFileInput.addEventListener('change', async () => {
   }
 });
 
-// Boot with OBR SDK
 OBR.onReady(async () => {
   try {
     state.roomId = OBR.room.id || 'default';
     state.protectedKeys.scene = readProtectedKeys(state.roomId, 'scene');
     state.protectedKeys.room = readProtectedKeys(state.roomId, 'room');
+    state.retiredNamespaces = readRetiredNamespaces(state.roomId);
     state.ready = true;
 
     const theme = await OBR.theme.getTheme().catch(() => null);
@@ -1267,7 +1312,7 @@ OBR.onReady(async () => {
       if (data?.kind !== 'activity-state') return;
       state.activeKeys.scene = new Set(Array.isArray(data.sceneKeys) ? data.sceneKeys : []);
       state.activeKeys.room = new Set(Array.isArray(data.roomKeys) ? data.roomKeys : []);
-      renderWorkspace();
+      renderAll();
     });
 
     void OBR.broadcast.sendMessage(ACTIVITY_CHANNEL, { request: 'activity' }, { destination: 'LOCAL' }).catch(() => {});
