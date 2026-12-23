@@ -612,7 +612,10 @@ function openSmartCleanModal() {
         el('div', { className: 'key-meta-row' }, [
           el('div', { className: 'tag-list' }, [
             el('span', { className: 'pill pill-muted', text: item.scope === 'scene' ? '场景' : '房间' }),
-            el('span', { className: 'tag tag-active', text: item.action === 'prune' ? '子树裁剪' : '删除键' }),
+            el('span', {
+              className: `tag ${item.action === 'compact' ? 'tag-authored' : 'tag-active'}`,
+              text: item.action === 'compact' ? '无损瘦身' : item.action === 'prune' ? '子树裁剪' : '删除键',
+            }),
           ]),
         ]),
         el('div', { className: 'simple-card-sub', style: 'margin-top:3px', text: item.reason }),
@@ -653,14 +656,19 @@ async function runSmartClean(impact) {
 
   try {
     const hasSceneOps = state.sceneReady
-      && (impact.sceneOps.deleteKeys.length > 0 || Object.keys(impact.sceneOps.pruneMap).length > 0);
-    const hasRoomOps = impact.roomOps.deleteKeys.length > 0 || Object.keys(impact.roomOps.pruneMap).length > 0;
+      && (impact.sceneOps.deleteKeys.length > 0
+        || Object.keys(impact.sceneOps.pruneMap).length > 0
+        || Object.keys(impact.sceneOps.transformMap || {}).length > 0);
+    const hasRoomOps = impact.roomOps.deleteKeys.length > 0
+      || Object.keys(impact.roomOps.pruneMap).length > 0
+      || Object.keys(impact.roomOps.transformMap || {}).length > 0;
 
     if (hasSceneOps) {
       const res = await executeMetadataCleanup(OBR, {
         scope: 'scene',
         deleteKeys: impact.sceneOps.deleteKeys,
         pruneMap: impact.sceneOps.pruneMap,
+        transformMap: impact.sceneOps.transformMap,
         roomId: state.roomId,
         label: '一键智能清理前备份（场景）',
         waitMs: hasRoomOps ? 0 : WRITE_BACK_CHECK_MS,
@@ -675,6 +683,7 @@ async function runSmartClean(impact) {
         scope: 'room',
         deleteKeys: impact.roomOps.deleteKeys,
         pruneMap: impact.roomOps.pruneMap,
+        transformMap: impact.roomOps.transformMap,
         roomId: state.roomId,
         label: '一键智能清理前备份（房间）',
         waitMs: WRITE_BACK_CHECK_MS,

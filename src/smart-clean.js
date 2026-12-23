@@ -6,11 +6,95 @@ import {
 } from './analyzer.js';
 import { extractNamespace } from './known-namespaces.js';
 
+/**
+ * 26 5etools search/catalog metadata fields verified to have ZERO references
+ * across the Bestiary renderer, panel, token-source, and background bundles.
+ * Explicitly PRESERVES used fields: page, hasToken, tokenHref, ENG_name,
+ * _suiteAliases, _suiteContent, and all combat/statblock fields.
+ */
+export const VERIFIED_UNUSED_MONSTER_FIELDS = Object.freeze([
+  'srd',
+  'srd52',
+  'basicRules',
+  'basicRules2024',
+  'otherSources',
+  'referenceSources',
+  'reprintedAs',
+  'environment',
+  'treasure',
+  'familiar',
+  'soundClip',
+  'traitTags',
+  'senseTags',
+  'actionTags',
+  'languageTags',
+  'damageTags',
+  'spellcastingTags',
+  'miscTags',
+  'conditionInflict',
+  'conditionInflictSpell',
+  'savingThrowForced',
+  'savingThrowForcedSpell',
+  'hasFluff',
+  'hasFluffImages',
+  'translator',
+  'altArt',
+]);
+
+const UNUSED_MONSTER_FIELD_SET = new Set(VERIFIED_UNUSED_MONSTER_FIELDS);
+
 function isStrictEmptyValue(value) {
   if (value === null || value === '') return true;
   if (Array.isArray(value)) return value.length === 0;
   if (isPlainObject(value)) return Object.keys(value).length === 0;
   return false;
+}
+
+function isMonsterStatblockEntry(entry) {
+  if (!isPlainObject(entry)) return false;
+  if (typeof entry.name !== 'string' || !entry.name.trim()) return false;
+  return entry.hp !== undefined
+    || entry.ac !== undefined
+    || entry.cr !== undefined
+    || isPlainObject(entry._suiteContent);
+}
+
+/**
+ * Losslessly strips only the 26 verified unused 5etools catalog/index fields
+ * from monster entries inside a dictionary object. Never mutates input.
+ */
+export function compactUnusedMonsterMap(value) {
+  if (!isPlainObject(value)) {
+    return { nextValue: value, removedFieldCount: 0, affectedEntries: 0 };
+  }
+  const nextValue = {};
+  let removedFieldCount = 0;
+  let affectedEntries = 0;
+
+  for (const [slug, entry] of Object.entries(value)) {
+    if (!isMonsterStatblockEntry(entry)) {
+      nextValue[slug] = entry;
+      continue;
+    }
+    const cleaned = {};
+    let entryRemoved = 0;
+    for (const [fk, fv] of Object.entries(entry)) {
+      if (UNUSED_MONSTER_FIELD_SET.has(fk)) {
+        entryRemoved += 1;
+      } else {
+        cleaned[fk] = fv;
+      }
+    }
+    if (entryRemoved > 0) {
+      removedFieldCount += entryRemoved;
+      affectedEntries += 1;
+      nextValue[slug] = cleaned;
+    } else {
+      nextValue[slug] = entry;
+    }
+  }
+
+  return { nextValue, removedFieldCount, affectedEntries };
 }
 
 function detectSupersededNamespaces(sceneMeta, roomMeta) {
@@ -44,14 +128,12 @@ function collectCharacterCardSafeCleanup(meta, protectedSet, activeSet) {
       : [],
   );
 
-  const removedSceneCardIds = new Set();
   const keptSceneCardIds = new Set();
 
   for (const key of Object.keys(meta)) {
     if (!key.startsWith('com.character-cards/scene-card/')) continue;
     const cid = key.slice('com.character-cards/scene-card/'.length);
     if (deletedIds.has(cid) && !protectedSet.has(key) && !activeSet.has(key)) {
-      removedSceneCardIds.add(cid);
       safeKeys.push({
         key,
         bytes: entryBytes(key, meta[key]),
@@ -68,7 +150,6 @@ function collectCharacterCardSafeCleanup(meta, protectedSet, activeSet) {
     if (val !== false) continue;
     if (protectedSet.has(key) || activeSet.has(key)) continue;
     const cid = key.slice('com.character-cards/shared-card/'.length);
-    // NEVER remove a false tombstone that still suppresses list-room or a kept scene-card!
     if (listRoomIds.has(cid) || keptSceneCardIds.has(cid)) continue;
     safeKeys.push({
       key,
@@ -108,12 +189,38 @@ function collectReimportableSubtreePrunes(meta, protectedSet, activeSet, already
         bytes: savedBytesEstimate,
         category: 'reimportable-cache',
         reason: keptAuthoredCount > 0
-          ? `移除 ${removableSubKeys.length} 项可重导词库缓存（已自动保留 ${keptAuthoredCount} 项自制内容）`
-          : `移除 ${removableSubKeys.length} 项可重导词库缓存`,
+          ? `移除 ${removableSubKeys.length} 项可重导词库缓存（保留 ${keptAuthoredCount} 项自制内容；取消勾选可保留词库秒开）`
+          : `移除 ${removableSubKeys.length} 项可重导词库缓存（取消勾选可保留词库秒开）`,
       });
     }
   }
   return prunes;
+}
+
+function collectLosslessMonsterCompactions(meta, protectedSet, activeSet, alreadyDeleting) {
+  const compactions = [];
+  for (const [key, value] of Object.entries(meta)) {
+    if (alreadyDeleting.has(key) || protectedSet.has(key) || activeSet.has(key)) continue;
+    if (!isPlainObject(value)) continue;
+
+    const { nextValue, removedFieldCount, affectedEntries } = compactUnusedMonsterMap(value);
+    if (removedFieldCount === 0) continue;
+
+    const before = entryBytes(key, value);
+    const after = entryBytes(key, nextValue);
+    const saved = Math.max(0, before - after);
+    if (saved === 0) continue;
+
+    compactions.push({
+      key,
+      bytes: saved,
+      removedFieldCount,
+      affectedEntries,
+      category: 'lossless-compact',
+      reason: `无损剥离 ${affectedEntries} 只怪物的 ${removedFieldCount} 个无用词库检索字段（altArt、soundClip、*Tags 等），不删怪、保留头像与全部属性`,
+    });
+  }
+  return compactions;
 }
 
 function scanScope(scope, meta, { protectedKeys, activeKeys, retiredNamespaces, supersededMap }) {
@@ -177,6 +284,22 @@ function scanScope(scope, meta, { protectedKeys, activeKeys, retiredNamespaces, 
     });
   }
 
+  for (const compact of collectLosslessMonsterCompactions(safeMeta, protectedSet, activeSet, seenKeys)) {
+    candidates.push({
+      id: `${scope}:compact:${compact.key}`,
+      scope,
+      action: 'compact',
+      key: compact.key,
+      namespace: extractNamespace(compact.key),
+      bytes: compact.bytes,
+      removedFieldCount: compact.removedFieldCount,
+      affectedEntries: compact.affectedEntries,
+      category: compact.category,
+      reason: compact.reason,
+      checked: true,
+    });
+  }
+
   candidates.sort((a, b) => b.bytes - a.bytes || a.key.localeCompare(b.key));
   return candidates;
 }
@@ -210,7 +333,6 @@ export function buildSmartCleanPlan({
   const allCandidates = [...sceneCandidates, ...roomCandidates];
   const impact = evaluateSmartCleanSelection(allCandidates, { sceneReady, sceneMeta, roomMeta });
 
-  // Helpful fallback suggestions when no auto-clean candidates exist
   const topHeavy = [];
   if (sceneReady) {
     for (const entry of analyzeMetadata(sceneMeta).keys.slice(0, 3)) {
@@ -236,14 +358,19 @@ export function evaluateSmartCleanSelection(candidates, { sceneReady = false, sc
   const buildOps = scope => {
     const deleteKeys = [];
     const pruneMap = {};
+    const transformMap = {};
+    const compactKeys = [];
     for (const c of selected) {
       if (c.scope !== scope) continue;
       if (c.action === 'delete') deleteKeys.push(c.key);
       else if (c.action === 'prune' && Array.isArray(c.subKeys) && c.subKeys.length > 0) {
         pruneMap[c.key] = c.subKeys;
+      } else if (c.action === 'compact') {
+        compactKeys.push(c.key);
+        transformMap[c.key] = current => compactUnusedMonsterMap(current).nextValue;
       }
     }
-    return { deleteKeys, pruneMap };
+    return { deleteKeys, pruneMap, transformMap, compactKeys };
   };
 
   const sceneOps = buildOps('scene');

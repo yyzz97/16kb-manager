@@ -43,6 +43,7 @@ export async function executeMetadataCleanup(
     scope,
     deleteKeys = [],
     pruneMap = {},
+    transformMap = {},
     deleteIfEmpty = false,
     roomId,
     storage,
@@ -58,6 +59,7 @@ export async function executeMetadataCleanup(
   const update = {};
   const actualDeletedKeys = [];
   const actualPrunedKeys = [];
+  const actualTransformedKeys = [];
 
   for (const key of deleteKeys) {
     if (Object.prototype.hasOwnProperty.call(beforeMeta, key)) {
@@ -66,22 +68,47 @@ export async function executeMetadataCleanup(
     }
   }
 
-  for (const [key, subKeys] of Object.entries(pruneMap || {})) {
+  const candidateModifyKeys = new Set([
+    ...Object.keys(pruneMap || {}),
+    ...Object.keys(transformMap || {}),
+  ]);
+
+  for (const key of candidateModifyKeys) {
     if (actualDeletedKeys.includes(key)) continue;
     if (!Object.prototype.hasOwnProperty.call(beforeMeta, key)) continue;
-    const list = Array.isArray(subKeys) ? subKeys : Array.from(subKeys || []);
-    if (list.length === 0) continue;
 
-    const pruned = pruneSubtree(beforeMeta[key], list);
-    const isNowEmpty = (Array.isArray(pruned) && pruned.length === 0)
-      || (isPlainObject(pruned) && Object.keys(pruned).length === 0);
+    let current = beforeMeta[key];
+    let changed = false;
+
+    const rawSubKeys = pruneMap?.[key];
+    const subKeys = Array.isArray(rawSubKeys) ? rawSubKeys : Array.from(rawSubKeys || []);
+    if (subKeys.length > 0) {
+      current = pruneSubtree(current, subKeys);
+      changed = true;
+      actualPrunedKeys.push({ key, removedCount: subKeys.length });
+    }
+
+    const transform = transformMap?.[key];
+    if (typeof transform === 'function') {
+      const beforeT = JSON.stringify(current);
+      const next = transform(current);
+      if (JSON.stringify(next) !== beforeT) {
+        current = next;
+        changed = true;
+        actualTransformedKeys.push(key);
+      }
+    }
+
+    if (!changed) continue;
+
+    const isNowEmpty = (Array.isArray(current) && current.length === 0)
+      || (isPlainObject(current) && Object.keys(current).length === 0);
 
     if (deleteIfEmpty && isNowEmpty) {
       update[key] = undefined;
       actualDeletedKeys.push(key);
     } else {
-      update[key] = pruned;
-      actualPrunedKeys.push({ key, removedCount: list.length });
+      update[key] = current;
     }
   }
 
@@ -93,13 +120,18 @@ export async function executeMetadataCleanup(
       savedBytes: 0,
       deletedKeys: [],
       prunedKeys: [],
+      transformedKeys: [],
       writtenBackKeys: [],
       afterMeta: beforeMeta,
     };
   }
 
   const scopeLabel = scope === 'scene' ? '场景' : '房间';
-  const defaultLabel = `清理前自动备份（${scopeLabel} · 删 ${actualDeletedKeys.length} 键${actualPrunedKeys.length ? ` / 裁剪 ${actualPrunedKeys.length} 键` : ''}）`;
+  const parts = [];
+  if (actualDeletedKeys.length) parts.push(`删 ${actualDeletedKeys.length} 键`);
+  if (actualPrunedKeys.length) parts.push(`裁剪 ${actualPrunedKeys.length} 键`);
+  if (actualTransformedKeys.length) parts.push(`无损瘦身 ${actualTransformedKeys.length} 键`);
+  const defaultLabel = `清理前自动备份（${scopeLabel} · ${parts.join(' / ')}）`;
   const snapshot = saveSnapshot(roomId, {
     scope,
     label: label || defaultLabel,
@@ -126,6 +158,7 @@ export async function executeMetadataCleanup(
     savedBytes: Math.max(0, beforeBytes - afterBytes),
     deletedKeys: actualDeletedKeys,
     prunedKeys: actualPrunedKeys,
+    transformedKeys: actualTransformedKeys,
     writtenBackKeys,
     afterMeta,
   };

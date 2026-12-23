@@ -252,31 +252,42 @@ export function pruneSubtree(value, pathKeysToRemove) {
   return value;
 }
 
-export function simulateCleanup(metadata, { deleteKeys = [], pruneMap = {} } = {}) {
+export function simulateCleanup(metadata, { deleteKeys = [], pruneMap = {}, transformMap = {} } = {}) {
   const safeMeta = isPlainObject(metadata) ? metadata : {};
   const deleteSet = new Set(deleteKeys);
   const nextMetadata = {};
   const removedKeys = [];
   const prunedKeys = [];
+  const transformedKeys = [];
 
   for (const [k, v] of Object.entries(safeMeta)) {
     if (deleteSet.has(k)) {
       removedKeys.push(k);
       continue;
     }
+    let current = v;
     const subKeys = pruneMap[k];
     if (subKeys && (Array.isArray(subKeys) ? subKeys.length > 0 : subKeys.size > 0)) {
-      const pruned = pruneSubtree(v, subKeys);
-      nextMetadata[k] = pruned;
+      const pruned = pruneSubtree(current, subKeys);
       prunedKeys.push({
         key: k,
         removedCount: Array.isArray(subKeys) ? subKeys.length : subKeys.size,
-        beforeBytes: entryBytes(k, v),
+        beforeBytes: entryBytes(k, current),
         afterBytes: entryBytes(k, pruned),
       });
-    } else {
-      nextMetadata[k] = v;
+      current = pruned;
     }
+    const transform = transformMap[k];
+    if (typeof transform === 'function') {
+      const beforeT = entryBytes(k, current);
+      const next = transform(current);
+      const afterT = entryBytes(k, next);
+      if (afterT !== beforeT) {
+        transformedKeys.push({ key: k, beforeBytes: beforeT, afterBytes: afterT });
+      }
+      current = next;
+    }
+    nextMetadata[k] = current;
   }
 
   const beforeBytes = utf8Bytes(safeMeta);
@@ -292,6 +303,7 @@ export function simulateCleanup(metadata, { deleteKeys = [], pruneMap = {} } = {
     remainingAfter: Math.max(0, LIMIT_BYTES - afterBytes),
     removedKeys,
     prunedKeys,
+    transformedKeys,
     nextMetadata,
   };
 }
