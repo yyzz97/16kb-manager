@@ -334,7 +334,13 @@ html, body {
 }
 
 .quota-card.active {
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 68%, transparent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent), var(--shadow-card);
+}
+
+.quota-card.active .quota-label {
+  color: var(--text);
 }
 
 .quota-head {
@@ -391,7 +397,8 @@ html, body {
 
 /* Smart One-Click Clean Strip */
 .smart-strip {
-  padding: 0 12px 8px;
+  padding: 0 12px 9px;
+  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 
@@ -470,44 +477,6 @@ html, body {
 
 .smart-btn[data-has-items="true"] .smart-btn-meta {
   color: var(--accent);
-}
-
-/* Tabs */
-.tabs {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 4px;
-  padding: 0 12px 8px;
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-
-.tab {
-  appearance: none;
-  padding: 6px 8px;
-  border-radius: var(--radius-mid);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-muted);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition-property: background-color, color, border-color;
-  transition-duration: 140ms;
-  transition-timing-function: ease-out;
-}
-
-.tab:hover {
-  color: var(--text);
-  background: var(--surface);
-}
-
-.tab.active {
-  color: var(--text);
-  background: var(--surface);
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-card);
 }
 
 /* Notice Banner */

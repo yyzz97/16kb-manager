@@ -1,6 +1,6 @@
 {
   "name": "16KB Manager",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "manifest_version": 1,
   "description": "通用 Owlbear Rodeo 16KB 元数据空间体检、一键清理与快照恢复工具（仅房主可用，自身零元数据占用）。",
   "author": "折云",

@@ -31,10 +31,10 @@ import {
 
 const dom = {
   roleBadge: document.querySelector('#role-badge'),
+  btnBackups: document.querySelector('#btn-backups'),
   btnRefresh: document.querySelector('#btn-refresh'),
   quotaStrip: document.querySelector('.quota-strip'),
   smartStrip: document.querySelector('.smart-strip'),
-  tabsNav: document.querySelector('.tabs'),
   quotaScene: document.querySelector('#quota-scene'),
   quotaScenePct: document.querySelector('#quota-scene-pct'),
   quotaSceneBar: document.querySelector('#quota-scene-bar'),
@@ -46,7 +46,6 @@ const dom = {
   btnSmartClean: document.querySelector('#btn-smart-clean'),
   smartBtnTitle: document.querySelector('#smart-btn-title'),
   smartBtnMeta: document.querySelector('#smart-btn-meta'),
-  tabs: [...document.querySelectorAll('.tab')],
   notice: document.querySelector('#notice'),
   workspace: document.querySelector('#workspace'),
   selectionBar: document.querySelector('#selection-bar'),
@@ -69,7 +68,7 @@ const state = {
   roomId: 'default',
   role: 'PLAYER',
   sceneReady: false,
-  activeTab: 'scene', // 'scene' | 'room' | 'backups'
+  activeTab: 'scene', // 'scene' | 'room'
   search: '',
   filter: 'all', // 'all' | 'large' | 'empty' | 'active' | 'locked'
   sceneMeta: {},
@@ -203,14 +202,24 @@ function currentSmartPlan() {
 
 function renderTopbarAndQuota() {
   const lockedForPlayer = state.ready && !isGm();
-  dom.roleBadge.textContent = !state.ready ? '连接中' : isGm() ? 'GM 房主' : '仅房主可用';
-  dom.roleBadge.className = `pill ${!state.ready ? 'pill-muted' : isGm() ? 'pill-gm' : 'pill-readonly'}`;
+  const showRoleBadge = !state.ready || lockedForPlayer;
+  dom.roleBadge.hidden = !showRoleBadge;
+  dom.roleBadge.textContent = !state.ready ? '连接中' : '仅房主可用';
+  dom.roleBadge.className = `pill ${!state.ready ? 'pill-muted' : 'pill-readonly'}`;
+
+  const showGmControls = state.ready && isGm();
+  dom.btnBackups.hidden = !showGmControls;
+  dom.btnBackups.disabled = state.busy;
+  if (showGmControls) {
+    const snapCount = listSnapshots(state.roomId).filter(s => s.scope === 'scene' || s.scope === 'room').length;
+    dom.btnBackups.textContent = snapCount > 0 ? `备份 (${snapCount})` : '备份';
+  }
+
   dom.btnRefresh.hidden = lockedForPlayer;
   dom.btnRefresh.disabled = state.busy || !state.ready || lockedForPlayer;
 
   dom.quotaStrip.hidden = lockedForPlayer;
   dom.smartStrip.hidden = lockedForPlayer;
-  dom.tabsNav.hidden = lockedForPlayer;
   if (lockedForPlayer) {
     return;
   }
@@ -245,7 +254,9 @@ function renderTopbarAndQuota() {
   dom.quotaRoomMeta.textContent = `${formatBytes(roomAnalysis.totalBytes)} / 16 KB · ${roomAnalysis.keyCount} 键`;
 
   dom.quotaScene.classList.toggle('active', state.activeTab === 'scene');
+  dom.quotaScene.setAttribute('aria-selected', String(state.activeTab === 'scene'));
   dom.quotaRoom.classList.toggle('active', state.activeTab === 'room');
+  dom.quotaRoom.setAttribute('aria-selected', String(state.activeTab === 'room'));
 
   // Smart one-click clean button state
   if (!state.ready) {
@@ -264,12 +275,6 @@ function renderTopbarAndQuota() {
     dom.smartBtnMeta.textContent = count > 0
       ? `发现 ${count} 项 · 可释放 ${formatBytes(plan.impact.totalSavedBytes)}`
       : '空间整洁 · 点击查看大项';
-  }
-
-  for (const tabBtn of dom.tabs) {
-    const active = tabBtn.dataset.tab === state.activeTab;
-    tabBtn.classList.toggle('active', active);
-    tabBtn.setAttribute('aria-selected', String(active));
   }
 }
 
@@ -353,17 +358,6 @@ function renderScopeWorkspace(scope) {
         onInput: e => {
           state.search = e.target.value;
           renderWorkspace();
-        },
-      }),
-      el('button', {
-        type: 'button',
-        className: 'btn btn-ghost',
-        text: '导出',
-        title: `导出当前${scope === 'scene' ? '场景' : '房间'}元数据 JSON`,
-        onClick: () => {
-          const payload = buildExportPayload({ scope, roomId: state.roomId, data: meta });
-          downloadJsonFile(`16kb-${scope}-backup-${Date.now()}.json`, payload);
-          setNotice('ok', `已导出当前${scope === 'scene' ? '场景' : '房间'}元数据备份（${formatBytes(analysis.totalBytes)}）。`);
         },
       }),
     ]),
@@ -1008,129 +1002,164 @@ async function runRestoreSnapshot(snapshot, { keys = null, exact = false } = {})
   }
 }
 
-function renderBackupsWorkspace() {
-  const snapshots = listSnapshots(state.roomId).filter(s => s.scope === 'scene' || s.scope === 'room');
-  const nodes = [];
+function openBackupsModal() {
+  const renderModal = () => {
+    const snapshots = listSnapshots(state.roomId).filter(s => s.scope === 'scene' || s.scope === 'room');
+    const retiredList = [...state.retiredNamespaces];
+    const bodyNodes = [];
 
-  nodes.push(el('div', { className: 'simple-card' }, [
-    el('div', { className: 'simple-card-title', text: '手动快照与备份导入/导出' }),
-    el('div', { className: 'simple-card-sub', text: '所有快照仅保存在本机浏览器中，不占用任何 Owlbear 16KB 元数据空间。' }),
-    el('div', { className: 'simple-card-actions' }, [
-      el('button', {
-        type: 'button',
-        className: 'btn btn-sm btn-ghost',
-        disabled: !state.sceneReady,
-        text: '备份当前场景',
-        onClick: () => {
-          saveSnapshot(state.roomId, { scope: 'scene', label: '手动备份（场景）', data: state.sceneMeta });
-          setNotice('ok', '已保存当前场景快照。');
-          renderWorkspace();
-        },
-      }),
-      el('button', {
-        type: 'button',
-        className: 'btn btn-sm btn-ghost',
-        text: '备份当前房间',
-        onClick: () => {
-          saveSnapshot(state.roomId, { scope: 'room', label: '手动备份（房间）', data: state.roomMeta });
-          setNotice('ok', '已保存当前房间快照。');
-          renderWorkspace();
-        },
-      }),
-      isGm() && el('button', {
-        type: 'button',
-        className: 'btn btn-sm btn-primary',
-        disabled: state.busy,
-        text: '导入 JSON 还原',
-        onClick: () => {
-          dom.importFileInput.value = '';
-          dom.importFileInput.click();
-        },
-      }),
-    ]),
-  ]));
+    bodyNodes.push(el('div', { className: 'simple-card' }, [
+      el('div', { className: 'simple-card-title', text: '手动快照与导入 / 导出' }),
+      el('div', { className: 'simple-card-sub', text: '所有快照仅保存在本机浏览器中，不占用 Owlbear 16KB 空间。' }),
+      el('div', { className: 'simple-card-actions' }, [
+        el('button', {
+          type: 'button',
+          className: 'btn btn-sm btn-ghost',
+          disabled: !state.sceneReady,
+          text: '备份场景',
+          onClick: () => {
+            saveSnapshot(state.roomId, { scope: 'scene', label: '手动备份（场景）', data: state.sceneMeta });
+            renderTopbarAndQuota();
+            renderModal();
+          },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-sm btn-ghost',
+          text: '备份房间',
+          onClick: () => {
+            saveSnapshot(state.roomId, { scope: 'room', label: '手动备份（房间）', data: state.roomMeta });
+            renderTopbarAndQuota();
+            renderModal();
+          },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-sm btn-ghost',
+          disabled: !state.sceneReady,
+          text: '导出场景 JSON',
+          onClick: () => {
+            const payload = buildExportPayload({ scope: 'scene', roomId: state.roomId, data: state.sceneMeta });
+            downloadJsonFile(`16kb-scene-backup-${Date.now()}.json`, payload);
+          },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-sm btn-ghost',
+          text: '导出房间 JSON',
+          onClick: () => {
+            const payload = buildExportPayload({ scope: 'room', roomId: state.roomId, data: state.roomMeta });
+            downloadJsonFile(`16kb-room-backup-${Date.now()}.json`, payload);
+          },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-sm btn-primary',
+          disabled: state.busy,
+          text: '导入 JSON 还原',
+          onClick: () => {
+            dom.importFileInput.value = '';
+            dom.importFileInput.click();
+          },
+        }),
+      ]),
+    ]));
 
-  // Retired extensions list (feeds One-Click Smart Clean across all scenes!)
-  const retiredList = [...state.retiredNamespaces];
-  nodes.push(el('div', { className: 'simple-card' }, [
-    el('div', { className: 'simple-card-title', text: `已标记的废弃扩展 (${retiredList.length})` }),
-    el('div', {
-      className: 'simple-card-sub',
-      text: '在场景或房间列表中对已卸载旧扩展点「标废弃」后，每次切到老场景点「一键智能清理」都会自动帮你扫清它的残留。',
-    }),
-    retiredList.length > 0 && el('div', { className: 'chip-row' }, retiredList.map(ns => el('button', {
-      type: 'button',
-      className: 'chip active',
-      text: `${ns} ×`,
-      title: '点击移出废弃扩展名单',
-      onClick: () => {
-        state.retiredNamespaces = toggleRetiredNamespace(state.roomId, ns);
-        renderAll();
-      },
-    }))),
-  ]));
+    bodyNodes.push(el('div', { className: 'simple-card' }, [
+      el('div', { className: 'simple-card-title', text: `已标记的废弃扩展 (${retiredList.length})` }),
+      el('div', {
+        className: 'simple-card-sub',
+        text: '标为废弃的旧扩展会在每次「一键智能清理」时自动勾选清理，点击标签可移出名单。',
+      }),
+      retiredList.length > 0 && el('div', { className: 'chip-row' }, retiredList.map(ns => el('button', {
+        type: 'button',
+        className: 'chip active',
+        text: `${ns} ×`,
+        title: '点击移出废弃扩展名单',
+        onClick: () => {
+          state.retiredNamespaces = toggleRetiredNamespace(state.roomId, ns);
+          renderAll();
+          renderModal();
+        },
+      }))),
+    ]));
 
-  if (snapshots.length === 0) {
-    nodes.push(el('div', {
-      className: 'empty-state',
-      text: '暂无本地快照。每次执行清理前都会自动为你生成一份回滚快照，也可点击上方按钮手动备份。',
-    }));
-  } else {
-    nodes.push(el('div', { className: 'card-stack' }, snapshots.map(snap => {
-      const scopeName = snap.scope === 'scene' ? '场景' : '房间';
-      return el('div', { className: 'simple-card' }, [
-        el('div', { className: 'simple-card-head' }, [
-          el('div', { className: 'group-title-wrap' }, [
-            el('div', { className: 'simple-card-title', text: snap.label }),
-            el('div', {
-              className: 'simple-card-sub tabular',
-              text: `${scopeName} · ${formatTime(snap.createdAt)} · ${snap.keyCount} 项 · ${formatBytes(snap.byteSize)}`,
+    if (snapshots.length === 0) {
+      bodyNodes.push(el('div', {
+        className: 'empty-state',
+        text: '暂无本地快照。每次执行清理前都会自动为你生成一份回滚快照，也可点击上方按钮手动备份。',
+      }));
+    } else {
+      bodyNodes.push(el('div', { className: 'card-stack' }, snapshots.map(snap => {
+        const scopeName = snap.scope === 'scene' ? '场景' : '房间';
+        return el('div', { className: 'simple-card' }, [
+          el('div', { className: 'simple-card-head' }, [
+            el('div', { className: 'group-title-wrap' }, [
+              el('div', { className: 'simple-card-title', text: snap.label }),
+              el('div', {
+                className: 'simple-card-sub tabular',
+                text: `${scopeName} · ${formatTime(snap.createdAt)} · ${snap.keyCount} 项 · ${formatBytes(snap.byteSize)}`,
+              }),
+            ]),
+            el('span', { className: 'pill pill-muted', text: scopeName }),
+          ]),
+          el('div', { className: 'simple-card-actions' }, [
+            el('button', {
+              type: 'button',
+              className: 'btn btn-sm btn-primary',
+              disabled: state.busy || (snap.scope === 'scene' && !state.sceneReady),
+              text: '按 Key 恢复',
+              onClick: () => openCherryPickRestoreModal(snap, { onBack: openBackupsModal }),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-sm btn-ghost',
+              disabled: state.busy || (snap.scope === 'scene' && !state.sceneReady),
+              text: '合并还原全部',
+              onClick: async () => {
+                closeModal();
+                await runRestoreSnapshot(snap, { exact: false });
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-sm btn-ghost',
+              text: '下载 JSON',
+              onClick: () => {
+                const payload = buildExportPayload({ scope: snap.scope, roomId: state.roomId, data: snap.data });
+                downloadJsonFile(`16kb-${snap.scope}-${snap.id}.json`, payload);
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-sm btn-danger-soft',
+              text: '删除',
+              onClick: () => {
+                deleteSnapshot(state.roomId, snap.id);
+                renderTopbarAndQuota();
+                renderModal();
+              },
             }),
           ]),
-          el('span', { className: 'pill pill-muted', text: scopeName }),
-        ]),
-        el('div', { className: 'simple-card-actions' }, [
-          isGm() && el('button', {
-            type: 'button',
-            className: 'btn btn-sm btn-primary',
-            disabled: state.busy || (snap.scope === 'scene' && !state.sceneReady),
-            text: '按 Key 恢复',
-            onClick: () => openCherryPickRestoreModal(snap),
-          }),
-          isGm() && el('button', {
-            type: 'button',
-            className: 'btn btn-sm btn-ghost',
-            disabled: state.busy || (snap.scope === 'scene' && !state.sceneReady),
-            text: '合并还原全部',
-            onClick: () => runRestoreSnapshot(snap, { exact: false }),
-          }),
-          el('button', {
-            type: 'button',
-            className: 'btn btn-sm btn-ghost',
-            text: '下载 JSON',
-            onClick: () => {
-              const payload = buildExportPayload({ scope: snap.scope, roomId: state.roomId, data: snap.data });
-              downloadJsonFile(`16kb-${snap.scope}-${snap.id}.json`, payload);
-            },
-          }),
-          el('button', {
-            type: 'button',
-            className: 'btn btn-sm btn-danger-soft',
-            text: '删除',
-            onClick: () => {
-              deleteSnapshot(state.roomId, snap.id);
-              renderWorkspace();
-            },
-          }),
-        ]),
-      ]);
-    })));
-  }
+        ]);
+      })));
+    }
 
-  dom.workspace.replaceChildren(...nodes);
+    openModal({
+      title: '备份与恢复',
+      subtitle: `本地快照 ${snapshots.length} 份 · 废弃扩展 ${retiredList.length} 个`,
+      bodyNodes,
+      footNodes: [
+        el('span', { className: 'simple-card-sub', text: '关闭后保留当前列表筛选与勾选' }),
+        el('button', { type: 'button', className: 'btn btn-ghost', text: '关闭', onClick: closeModal }),
+      ],
+    });
+  };
+
+  renderModal();
 }
 
-function openCherryPickRestoreModal(snapshot, { allowScopeChoice = false } = {}) {
+function openCherryPickRestoreModal(snapshot, { allowScopeChoice = false, onBack = null } = {}) {
   let targetScope = snapshot.scope || (state.sceneReady ? 'scene' : 'room');
   const allKeys = Object.keys(snapshot.data).sort((a, b) => entryBytes(b, snapshot.data[b]) - entryBytes(a, snapshot.data[a]));
   const selected = new Set(allKeys);
@@ -1197,7 +1226,12 @@ function openCherryPickRestoreModal(snapshot, { allowScopeChoice = false } = {})
       subtitle: `${snapshot.label || '备份文件'} · 所选约 ${formatBytes(restoreBytes)}`,
       bodyNodes,
       footNodes: [
-        el('button', { type: 'button', className: 'btn btn-ghost', text: '取消', onClick: closeModal }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-ghost',
+          text: onBack ? '返回备份' : '取消',
+          onClick: onBack || closeModal,
+        }),
         el('button', {
           type: 'button',
           className: 'btn btn-primary',
@@ -1234,8 +1268,7 @@ function renderWorkspace() {
     return;
   }
   if (state.activeTab === 'scene') renderScopeWorkspace('scene');
-  else if (state.activeTab === 'room') renderScopeWorkspace('room');
-  else renderBackupsWorkspace();
+  else renderScopeWorkspace('room');
 }
 
 function renderAll() {
@@ -1284,14 +1317,14 @@ function switchTab(tab) {
 }
 
 dom.btnRefresh.addEventListener('click', () => { void refreshAll(false); });
+dom.btnBackups.addEventListener('click', () => {
+  if (state.ready && isGm() && !state.busy) openBackupsModal();
+});
 dom.quotaScene.addEventListener('click', () => switchTab('scene'));
 dom.quotaRoom.addEventListener('click', () => switchTab('room'));
 dom.btnSmartClean.addEventListener('click', () => {
   if (state.ready && isGm() && !state.busy) openSmartCleanModal();
 });
-for (const btn of dom.tabs) {
-  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-}
 dom.btnClearSelection.addEventListener('click', () => {
   if (state.activeTab === 'scene' || state.activeTab === 'room') {
     state.selectedKeys[state.activeTab].clear();
