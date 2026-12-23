@@ -21,6 +21,6 @@ test('manifest configures top-toolbar popover with unversioned URLs', async () =
 test('icon.svg is a valid 2x2 white silhouette vector', async () => {
   const svg = await readFile(new URL('../public/icon.svg', import.meta.url), 'utf8');
   assert.match(svg, /viewBox="0 0 64 64"/);
-  assert.match(svg, /stroke="white"/);
+  assert.match(svg, /fill="white"/);
   assert.equal(/<text\b/i.test(svg), false, 'Use pure vector paths instead of system-font <text>');
 });
