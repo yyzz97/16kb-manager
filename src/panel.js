@@ -32,6 +32,9 @@ import {
 const dom = {
   roleBadge: document.querySelector('#role-badge'),
   btnRefresh: document.querySelector('#btn-refresh'),
+  quotaStrip: document.querySelector('.quota-strip'),
+  smartStrip: document.querySelector('.smart-strip'),
+  tabsNav: document.querySelector('.tabs'),
   quotaScene: document.querySelector('#quota-scene'),
   quotaScenePct: document.querySelector('#quota-scene-pct'),
   quotaSceneBar: document.querySelector('#quota-scene-bar'),
@@ -199,9 +202,18 @@ function currentSmartPlan() {
 }
 
 function renderTopbarAndQuota() {
-  dom.roleBadge.textContent = !state.ready ? '连接中' : isGm() ? 'GM 房主' : '玩家只读';
+  const lockedForPlayer = state.ready && !isGm();
+  dom.roleBadge.textContent = !state.ready ? '连接中' : isGm() ? 'GM 房主' : '仅房主可用';
   dom.roleBadge.className = `pill ${!state.ready ? 'pill-muted' : isGm() ? 'pill-gm' : 'pill-readonly'}`;
-  dom.btnRefresh.disabled = state.busy || !state.ready;
+  dom.btnRefresh.hidden = lockedForPlayer;
+  dom.btnRefresh.disabled = state.busy || !state.ready || lockedForPlayer;
+
+  dom.quotaStrip.hidden = lockedForPlayer;
+  dom.smartStrip.hidden = lockedForPlayer;
+  dom.tabsNav.hidden = lockedForPlayer;
+  if (lockedForPlayer) {
+    return;
+  }
 
   const sceneAnalysis = analyzeMetadata(state.sceneMeta, {
     activeKeys: state.activeKeys.scene,
@@ -1199,6 +1211,19 @@ function renderWorkspace() {
     dom.workspace.replaceChildren(el('div', { className: 'empty-state', text: '正在连接 Owlbear Rodeo 房间…' }));
     return;
   }
+  if (!isGm()) {
+    dom.workspace.replaceChildren(
+      el('div', { className: 'gm-gate' }, [
+        el('div', { className: 'gm-gate-icon', text: 'GM', 'aria-hidden': 'true' }),
+        el('div', { className: 'gm-gate-title', text: '仅限房主（GM）使用' }),
+        el('p', {
+          className: 'gm-gate-desc',
+          text: '16KB 管理器用于房主检查和清理房间与场景的底层元数据。为保护房主敏感数据（如怪物图鉴与隐藏配置），玩家端不读取也不展示任何元数据。',
+        }),
+      ]),
+    );
+    return;
+  }
   if (state.activeTab === 'scene') renderScopeWorkspace('scene');
   else if (state.activeTab === 'room') renderScopeWorkspace('room');
   else renderBackupsWorkspace();
@@ -1214,12 +1239,24 @@ function renderAll() {
 async function refreshAll(silent = false) {
   if (!state.ready) return;
   try {
-    const [role, ready, roomMeta] = await Promise.all([
-      OBR.player.getRole(),
+    const role = await OBR.player.getRole();
+    state.role = role;
+    if (role !== 'GM') {
+      state.sceneReady = false;
+      state.sceneMeta = {};
+      state.roomMeta = {};
+      state.selectedKeys.scene.clear();
+      state.selectedKeys.room.clear();
+      closeModal();
+      clearNotice();
+      renderAll();
+      return;
+    }
+
+    const [ready, roomMeta] = await Promise.all([
       OBR.scene.isReady(),
       OBR.room.getMetadata(),
     ]);
-    state.role = role;
     state.sceneReady = ready;
     state.roomMeta = roomMeta || {};
     state.sceneMeta = ready ? ((await OBR.scene.getMetadata()) || {}) : {};
@@ -1294,17 +1331,20 @@ OBR.onReady(async () => {
     OBR.player.onChange(player => {
       if (player.role !== state.role) {
         state.role = player.role;
-        renderAll();
+        void refreshAll(true);
       }
     });
-    OBR.scene.onReadyChange(() => { void refreshAll(true); });
+    OBR.scene.onReadyChange(() => {
+      if (!isGm()) return;
+      void refreshAll(true);
+    });
     OBR.scene.onMetadataChange(meta => {
-      if (!state.sceneReady || state.busy) return;
+      if (!isGm() || !state.sceneReady || state.busy) return;
       state.sceneMeta = meta || {};
       renderAll();
     });
     OBR.room.onMetadataChange(meta => {
-      if (state.busy) return;
+      if (!isGm() || state.busy) return;
       state.roomMeta = meta || {};
       renderAll();
     });

@@ -35,6 +35,7 @@ export function computeBadgeState(sceneBytes, roomBytes, limit = LIMIT_BYTES) {
 
 export function startBackgroundMonitor(OBR) {
   const removers = [];
+  const gmRemovers = [];
   let closed = false;
   let isGm = false;
   let sceneReady = false;
@@ -48,6 +49,7 @@ export function startBackgroundMonitor(OBR) {
   let lastBadgeKey = '';
 
   function publishActivity() {
+    if (!isGm) return;
     void OBR.broadcast.sendMessage(
       ACTIVITY_CHANNEL,
       {
@@ -75,7 +77,23 @@ export function startBackgroundMonitor(OBR) {
     }, 250);
   }
 
+  function stopGmWatchers() {
+    while (gmRemovers.length > 0) {
+      const remove = gmRemovers.pop();
+      try { remove(); } catch {}
+    }
+    sceneReady = false;
+    sceneBytes = 0;
+    roomBytes = 0;
+    prevSceneMeta = null;
+    prevRoomMeta = null;
+    activeSceneKeys.clear();
+    activeRoomKeys.clear();
+    scheduleBadgeUpdate();
+  }
+
   function handleSceneMeta(meta, trackChanges) {
+    if (!isGm) return;
     const safe = isPlainObject(meta) ? meta : {};
     if (trackChanges && prevSceneMeta) {
       const changed = diffChangedKeys(prevSceneMeta, safe);
@@ -90,6 +108,7 @@ export function startBackgroundMonitor(OBR) {
   }
 
   function handleRoomMeta(meta, trackChanges) {
+    if (!isGm) return;
     const safe = isPlainObject(meta) ? meta : {};
     if (trackChanges && prevRoomMeta) {
       const changed = diffChangedKeys(prevRoomMeta, safe);
@@ -104,6 +123,7 @@ export function startBackgroundMonitor(OBR) {
   }
 
   async function syncScene(ready) {
+    if (!isGm) return;
     sceneReady = ready;
     activeSceneKeys.clear();
     prevSceneMeta = null;
@@ -115,51 +135,67 @@ export function startBackgroundMonitor(OBR) {
     }
     try {
       const meta = await OBR.scene.getMetadata();
-      if (closed || !sceneReady) return;
+      if (closed || !isGm || !sceneReady) return;
       handleSceneMeta(meta, false);
     } catch {
       // Scene may have closed mid-flight
     }
   }
 
+  async function startGmWatchers() {
+    stopGmWatchers();
+    if (closed || !isGm) return;
+
+    gmRemovers.push(
+      OBR.scene.onReadyChange(nextReady => {
+        void syncScene(nextReady);
+      }),
+      OBR.scene.onMetadataChange(meta => {
+        if (!isGm || !sceneReady) return;
+        handleSceneMeta(meta, true);
+      }),
+      OBR.room.onMetadataChange(meta => {
+        if (!isGm) return;
+        handleRoomMeta(meta, true);
+      }),
+      OBR.broadcast.onMessage(ACTIVITY_CHANNEL, ({ data }) => {
+        if (isGm && data?.request === 'activity') {
+          publishActivity();
+        }
+      }),
+    );
+
+    const [ready, roomMeta] = await Promise.all([
+      OBR.scene.isReady(),
+      OBR.room.getMetadata(),
+    ]);
+    if (closed || !isGm) return;
+    handleRoomMeta(roomMeta, false);
+    await syncScene(ready);
+    scheduleBadgeUpdate();
+  }
+
   OBR.onReady(async () => {
     try {
-      const [role, ready, roomMeta] = await Promise.all([
-        OBR.player.getRole(),
-        OBR.scene.isReady(),
-        OBR.room.getMetadata(),
-      ]);
+      const role = await OBR.player.getRole();
       if (closed) return;
       isGm = role === 'GM';
-      handleRoomMeta(roomMeta, false);
 
       removers.push(
         OBR.player.onChange(player => {
           const nextGm = player.role === 'GM';
-          if (nextGm !== isGm) {
-            isGm = nextGm;
-            scheduleBadgeUpdate();
-          }
-        }),
-        OBR.scene.onReadyChange(nextReady => {
-          void syncScene(nextReady);
-        }),
-        OBR.scene.onMetadataChange(meta => {
-          if (!sceneReady) return;
-          handleSceneMeta(meta, true);
-        }),
-        OBR.room.onMetadataChange(meta => {
-          handleRoomMeta(meta, true);
-        }),
-        OBR.broadcast.onMessage(ACTIVITY_CHANNEL, ({ data }) => {
-          if (data?.request === 'activity') {
-            publishActivity();
-          }
+          if (nextGm === isGm) return;
+          isGm = nextGm;
+          if (isGm) void startGmWatchers();
+          else stopGmWatchers();
         }),
       );
 
-      await syncScene(ready);
-      scheduleBadgeUpdate();
+      if (isGm) {
+        await startGmWatchers();
+      } else {
+        scheduleBadgeUpdate();
+      }
     } catch (error) {
       console.warn('[16kb-manager] 后台监控初始化失败', error);
     }
@@ -168,6 +204,7 @@ export function startBackgroundMonitor(OBR) {
   return () => {
     closed = true;
     clearTimeout(badgeTimer);
+    stopGmWatchers();
     for (const remove of removers) remove();
   };
 }
