@@ -55,3 +55,17 @@ test('export and import payload round-trip and raw JSON support', () => {
   assert.throws(() => parseImportPayload('not json'), /JSON 格式无效/);
   assert.throws(() => parseImportPayload('[1,2,3]'), /必须是 JSON 对象/);
 });
+
+test('falls back cleanly to memory storage when localStorage throws SecurityError (Edge strict mode)', () => {
+  const blockedStore = {
+    getItem() { const err = new Error('Access denied'); err.name = 'SecurityError'; throw err; },
+    setItem() { const err = new Error('Access denied'); err.name = 'SecurityError'; throw err; },
+  };
+  const snap = saveSnapshot('edge-room', { scope: 'scene', label: '安全降级', data: { 'a/b': 1 } }, blockedStore);
+  assert.ok(snap.id);
+  const loaded = listSnapshots('edge-room', blockedStore);
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].label, '安全降级');
+  deleteSnapshot('edge-room', snap.id, blockedStore);
+  assert.equal(listSnapshots('edge-room', blockedStore).length, 0);
+});

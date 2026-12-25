@@ -62,6 +62,9 @@ const dom = {
   importFileInput: document.querySelector('#import-file-input'),
 };
 
+const SUBTREE_PAGE_SIZE = 100;
+const RENDER_DEBOUNCE_MS = 150;
+
 const state = {
   ready: false,
   busy: false,
@@ -73,6 +76,7 @@ const state = {
   filter: 'all', // 'all' | 'large' | 'empty' | 'active' | 'locked'
   sceneMeta: {},
   roomMeta: {},
+  snapshotCount: 0,
   activeKeys: { scene: new Set(), room: new Set() },
   protectedKeys: { scene: new Set(), room: new Set() },
   retiredNamespaces: new Set(),
@@ -80,6 +84,30 @@ const state = {
   collapsedGroups: { scene: new Set(), room: new Set() },
   notice: null,
 };
+
+let renderTimer = null;
+
+function setsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
+function refreshSnapshotCount() {
+  state.snapshotCount = listSnapshots(state.roomId).filter(
+    s => s.scope === 'scene' || s.scope === 'room',
+  ).length;
+}
+
+function scheduleRenderAll(delayMs = RENDER_DEBOUNCE_MS) {
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    renderAll();
+  }, delayMs);
+}
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -189,18 +217,33 @@ function closeModal() {
   dom.modalFoot.replaceChildren();
 }
 
-function currentSmartPlan() {
+function computeAnalyses() {
+  return {
+    scene: analyzeMetadata(state.sceneMeta, {
+      activeKeys: state.activeKeys.scene,
+      protectedKeys: state.protectedKeys.scene,
+    }),
+    room: analyzeMetadata(state.roomMeta, {
+      activeKeys: state.activeKeys.room,
+      protectedKeys: state.protectedKeys.room,
+    }),
+  };
+}
+
+function currentSmartPlan(analyses = null) {
   return buildSmartCleanPlan({
     sceneReady: state.sceneReady,
     sceneMeta: state.sceneMeta,
     roomMeta: state.roomMeta,
+    sceneAnalysis: analyses?.scene || null,
+    roomAnalysis: analyses?.room || null,
     protectedKeys: state.protectedKeys,
     activeKeys: state.activeKeys,
     retiredNamespaces: state.retiredNamespaces,
   });
 }
 
-function renderTopbarAndQuota() {
+function renderTopbarAndQuota(analyses = null) {
   const lockedForPlayer = state.ready && !isGm();
   const showRoleBadge = !state.ready || lockedForPlayer;
   dom.roleBadge.hidden = !showRoleBadge;
@@ -211,8 +254,7 @@ function renderTopbarAndQuota() {
   dom.btnBackups.hidden = !showGmControls;
   dom.btnBackups.disabled = state.busy;
   if (showGmControls) {
-    const snapCount = listSnapshots(state.roomId).filter(s => s.scope === 'scene' || s.scope === 'room').length;
-    dom.btnBackups.textContent = snapCount > 0 ? `备份 (${snapCount})` : '备份';
+    dom.btnBackups.textContent = state.snapshotCount > 0 ? `备份 (${state.snapshotCount})` : '备份';
   }
 
   dom.btnRefresh.hidden = lockedForPlayer;
@@ -224,14 +266,9 @@ function renderTopbarAndQuota() {
     return;
   }
 
-  const sceneAnalysis = analyzeMetadata(state.sceneMeta, {
-    activeKeys: state.activeKeys.scene,
-    protectedKeys: state.protectedKeys.scene,
-  });
-  const roomAnalysis = analyzeMetadata(state.roomMeta, {
-    activeKeys: state.activeKeys.room,
-    protectedKeys: state.protectedKeys.room,
-  });
+  const resolved = analyses || computeAnalyses();
+  const sceneAnalysis = resolved.scene;
+  const roomAnalysis = resolved.room;
 
   if (state.sceneReady) {
     dom.quotaScenePct.textContent = formatPercent(sceneAnalysis.totalBytes);
@@ -268,7 +305,7 @@ function renderTopbarAndQuota() {
     dom.btnSmartClean.dataset.hasItems = 'false';
     dom.smartBtnMeta.textContent = '仅房主可用';
   } else {
-    const plan = currentSmartPlan();
+    const plan = currentSmartPlan(resolved);
     const count = plan.candidates.length;
     dom.btnSmartClean.disabled = state.busy;
     dom.btnSmartClean.dataset.hasItems = String(count > 0);
@@ -311,7 +348,7 @@ function matchesFilter(entry) {
   return true;
 }
 
-function renderScopeWorkspace(scope) {
+function renderScopeWorkspace(scope, cachedAnalysis = null) {
   if (scope === 'scene' && !state.sceneReady) {
     dom.workspace.replaceChildren(
       el('div', { className: 'empty-state', text: '当前尚未打开场景。进入场景后会自动扫描 scene.metadata。' }),
@@ -320,7 +357,7 @@ function renderScopeWorkspace(scope) {
   }
 
   const meta = scope === 'scene' ? state.sceneMeta : state.roomMeta;
-  const analysis = analyzeMetadata(meta, {
+  const analysis = cachedAnalysis || analyzeMetadata(meta, {
     activeKeys: state.activeKeys[scope],
     protectedKeys: state.protectedKeys[scope],
   });
@@ -331,15 +368,6 @@ function renderScopeWorkspace(scope) {
     }
   }
 
-  const nodes = [];
-
-  if (!isGm()) {
-    nodes.push(el('div', {
-      className: 'warn-callout',
-      text: '当前为玩家身份：仅支持查看空间占用，清理、裁剪与还原功能仅限房主（GM）使用。',
-    }));
-  }
-
   const filters = [
     ['all', `全部 (${analysis.keyCount})`],
     ['large', '超大 (>2KB)'],
@@ -348,161 +376,179 @@ function renderScopeWorkspace(scope) {
     ['locked', `已加锁 (${state.protectedKeys[scope].size})`],
   ];
 
-  nodes.push(el('div', { className: 'toolbar' }, [
-    el('div', { className: 'toolbar-row' }, [
-      el('input', {
-        className: 'search-input',
-        type: 'search',
-        placeholder: '搜索 key、命名空间或内容摘要…',
-        value: state.search,
-        onInput: e => {
-          state.search = e.target.value;
-          renderWorkspace();
-        },
-      }),
-    ]),
-    el('div', { className: 'chip-row' }, filters.map(([id, label]) => el('button', {
+  const groupsContainer = el('div', { className: 'card-stack' });
+
+  const renderGroupsOnly = () => {
+    const groupNodes = [];
+    const visibleGroups = analysis.groups
+      .map(g => ({ ...g, keys: g.keys.filter(matchesFilter) }))
+      .filter(g => g.keys.length > 0);
+
+    if (visibleGroups.length === 0) {
+      groupNodes.push(el('div', {
+        className: 'empty-state',
+        text: analysis.keyCount === 0
+          ? `当前${scope === 'scene' ? '场景' : '房间'}元数据为空（0 B）。`
+          : '没有匹配当前筛选条件的条目。',
+      }));
+    } else {
+      for (const group of visibleGroups) {
+        const collapsed = state.collapsedGroups[scope].has(group.namespace) && !state.search.trim();
+        const selectableInGroup = group.keys.filter(k => !k.isProtected);
+        const allSelected = selectableInGroup.length > 0
+          && selectableInGroup.every(k => state.selectedKeys[scope].has(k.key));
+        const isRetired = state.retiredNamespaces.has(group.namespace);
+
+        const groupCard = el('section', { className: `group-card ${collapsed ? 'collapsed' : ''}` }, [
+          el('div', { className: 'group-head' }, [
+            el('button', {
+              type: 'button',
+              className: 'group-toggle',
+              onClick: () => {
+                if (state.collapsedGroups[scope].has(group.namespace)) {
+                  state.collapsedGroups[scope].delete(group.namespace);
+                } else {
+                  state.collapsedGroups[scope].add(group.namespace);
+                }
+                renderGroupsOnly();
+              },
+            }, [
+              el('span', { className: 'chevron', text: '▾', 'aria-hidden': 'true' }),
+              el('div', { className: 'group-title-wrap' }, [
+                el('div', { className: 'group-title', text: group.label }),
+                el('div', {
+                  className: 'group-sub tabular',
+                  text: `${group.known ? `${group.namespace} · ` : ''}${group.keys.length} 键 · 占 ${formatPercent(group.totalBytes)}${isRetired ? ' · 已标废弃' : ''}`,
+                }),
+              ]),
+            ]),
+            el('div', { className: 'group-right' }, [
+              el('span', { className: 'group-size tabular', text: formatBytes(group.totalBytes) }),
+              isGm() && el('button', {
+                type: 'button',
+                className: `btn btn-sm ${isRetired ? 'btn-danger-soft' : 'btn-ghost'}`,
+                text: isRetired ? '已废弃' : '标废弃',
+                title: isRetired ? '取消废弃标记' : '标记为已卸载旧扩展，以后「一键智能清理」会自动勾选清理',
+                onClick: () => {
+                  state.retiredNamespaces = toggleRetiredNamespace(state.roomId, group.namespace);
+                  renderAll();
+                },
+              }),
+              isGm() && selectableInGroup.length > 0 && el('button', {
+                type: 'button',
+                className: 'btn btn-sm btn-ghost',
+                text: allSelected ? '取消组' : '选本组',
+                onClick: () => {
+                  for (const item of selectableInGroup) {
+                    if (allSelected) state.selectedKeys[scope].delete(item.key);
+                    else state.selectedKeys[scope].add(item.key);
+                  }
+                  renderGroupsOnly();
+                  renderSelectionBar();
+                },
+              }),
+            ]),
+          ]),
+          el('div', { className: 'group-body' }, [
+            ...group.hints.map(hint => el('div', { className: 'group-hint', text: `⚠ ${hint}` })),
+            el('div', { className: 'key-list' }, group.keys.map(entry => {
+              const checked = state.selectedKeys[scope].has(entry.key);
+              return el('div', { className: `key-row ${checked ? 'selected' : ''}` }, [
+                isGm() && el('input', {
+                  className: 'key-check',
+                  type: 'checkbox',
+                  checked,
+                  disabled: entry.isProtected || state.busy,
+                  title: entry.isProtected ? '已加锁保护，解锁后才可勾选清理' : '勾选此键以清理',
+                  onChange: e => {
+                    if (e.target.checked) state.selectedKeys[scope].add(entry.key);
+                    else state.selectedKeys[scope].delete(entry.key);
+                    renderGroupsOnly();
+                    renderSelectionBar();
+                  },
+                }),
+                el('div', { className: 'key-main' }, [
+                  el('div', { className: 'key-top' }, [
+                    el('span', { className: 'key-name', text: entry.key }),
+                    el('span', { className: 'key-bytes tabular', text: formatBytes(entry.bytes) }),
+                  ]),
+                  el('div', { className: 'key-preview', text: `${entry.valueType} · ${entry.preview}` }),
+                  el('div', { className: 'key-meta-row' }, [
+                    el('div', { className: 'tag-list' }, [
+                      isRetired && el('span', { className: 'tag tag-retired', text: '已废弃' }),
+                      entry.huge && el('span', { className: 'tag tag-huge', text: '超大' }),
+                      entry.isActive && el('span', { className: 'tag tag-active', text: '活跃' }),
+                      entry.isFalseValue && el('span', { className: 'tag tag-warn', text: 'false' }),
+                      entry.isProtected && el('span', { className: 'tag tag-lock', text: '已加锁' }),
+                    ]),
+                    el('div', { className: 'key-actions' }, [
+                      el('button', {
+                        type: 'button',
+                        className: 'btn btn-sm btn-ghost',
+                        text: entry.canPrune && isGm() ? '查看/裁剪' : '查看',
+                        onClick: () => openSubtreeModal(scope, entry.key),
+                      }),
+                      el('button', {
+                        type: 'button',
+                        className: 'btn btn-sm btn-ghost',
+                        text: entry.isProtected ? '解锁' : '加锁',
+                        title: entry.isProtected ? '解除本地保护' : '加入本地保护白名单，防止误删',
+                        onClick: () => {
+                          state.protectedKeys[scope] = toggleProtectedKey(state.roomId, scope, entry.key);
+                          if (state.protectedKeys[scope].has(entry.key)) {
+                            state.selectedKeys[scope].delete(entry.key);
+                          }
+                          renderAll();
+                        },
+                      }),
+                    ]),
+                  ]),
+                ]),
+              ]);
+            })),
+          ]),
+        ]);
+        groupNodes.push(groupCard);
+      }
+    }
+    groupsContainer.replaceChildren(...groupNodes);
+  };
+
+  const chipRow = el('div', { className: 'chip-row' });
+  const renderChips = () => {
+    chipRow.replaceChildren(...filters.map(([id, label]) => el('button', {
       type: 'button',
       className: `chip ${state.filter === id ? 'active' : ''}`,
       text: label,
       onClick: () => {
         state.filter = id;
-        renderWorkspace();
+        renderChips();
+        renderGroupsOnly();
       },
-    }))),
-  ]));
+    })));
+  };
 
-  const visibleGroups = analysis.groups
-    .map(g => ({ ...g, keys: g.keys.filter(matchesFilter) }))
-    .filter(g => g.keys.length > 0);
+  const searchInput = el('input', {
+    className: 'search-input',
+    type: 'search',
+    placeholder: '搜索 key、命名空间或内容摘要…',
+    value: state.search,
+    onInput: e => {
+      state.search = e.target.value;
+      renderGroupsOnly();
+    },
+  });
 
-  if (visibleGroups.length === 0) {
-    nodes.push(el('div', {
-      className: 'empty-state',
-      text: analysis.keyCount === 0
-        ? `当前${scope === 'scene' ? '场景' : '房间'}元数据为空（0 B）。`
-        : '没有匹配当前筛选条件的条目。',
-    }));
-  } else {
-    for (const group of visibleGroups) {
-      const collapsed = state.collapsedGroups[scope].has(group.namespace) && !state.search.trim();
-      const selectableInGroup = group.keys.filter(k => !k.isProtected);
-      const allSelected = selectableInGroup.length > 0
-        && selectableInGroup.every(k => state.selectedKeys[scope].has(k.key));
-      const isRetired = state.retiredNamespaces.has(group.namespace);
+  renderChips();
+  renderGroupsOnly();
 
-      const groupCard = el('section', { className: `group-card ${collapsed ? 'collapsed' : ''}` }, [
-        el('div', { className: 'group-head' }, [
-          el('button', {
-            type: 'button',
-            className: 'group-toggle',
-            onClick: () => {
-              if (state.collapsedGroups[scope].has(group.namespace)) {
-                state.collapsedGroups[scope].delete(group.namespace);
-              } else {
-                state.collapsedGroups[scope].add(group.namespace);
-              }
-              renderWorkspace();
-            },
-          }, [
-            el('span', { className: 'chevron', text: '▾', 'aria-hidden': 'true' }),
-            el('div', { className: 'group-title-wrap' }, [
-              el('div', { className: 'group-title', text: group.label }),
-              el('div', {
-                className: 'group-sub tabular',
-                text: `${group.known ? `${group.namespace} · ` : ''}${group.keys.length} 键 · 占 ${formatPercent(group.totalBytes)}${isRetired ? ' · 已标废弃' : ''}`,
-              }),
-            ]),
-          ]),
-          el('div', { className: 'group-right' }, [
-            el('span', { className: 'group-size tabular', text: formatBytes(group.totalBytes) }),
-            isGm() && el('button', {
-              type: 'button',
-              className: `btn btn-sm ${isRetired ? 'btn-danger-soft' : 'btn-ghost'}`,
-              text: isRetired ? '已废弃' : '标废弃',
-              title: isRetired ? '取消废弃标记' : '标记为已卸载旧扩展，以后「一键智能清理」会自动勾选清理',
-              onClick: () => {
-                state.retiredNamespaces = toggleRetiredNamespace(state.roomId, group.namespace);
-                renderAll();
-              },
-            }),
-            isGm() && selectableInGroup.length > 0 && el('button', {
-              type: 'button',
-              className: 'btn btn-sm btn-ghost',
-              text: allSelected ? '取消组' : '选本组',
-              onClick: () => {
-                for (const item of selectableInGroup) {
-                  if (allSelected) state.selectedKeys[scope].delete(item.key);
-                  else state.selectedKeys[scope].add(item.key);
-                }
-                renderAll();
-              },
-            }),
-          ]),
-        ]),
-        el('div', { className: 'group-body' }, [
-          ...group.hints.map(hint => el('div', { className: 'group-hint', text: `⚠ ${hint}` })),
-          el('div', { className: 'key-list' }, group.keys.map(entry => {
-            const checked = state.selectedKeys[scope].has(entry.key);
-            return el('div', { className: `key-row ${checked ? 'selected' : ''}` }, [
-              isGm() && el('input', {
-                className: 'key-check',
-                type: 'checkbox',
-                checked,
-                disabled: entry.isProtected || state.busy,
-                title: entry.isProtected ? '已加锁保护，解锁后才可勾选清理' : '勾选此键以清理',
-                onChange: e => {
-                  if (e.target.checked) state.selectedKeys[scope].add(entry.key);
-                  else state.selectedKeys[scope].delete(entry.key);
-                  renderAll();
-                },
-              }),
-              el('div', { className: 'key-main' }, [
-                el('div', { className: 'key-top' }, [
-                  el('span', { className: 'key-name', text: entry.key }),
-                  el('span', { className: 'key-bytes tabular', text: formatBytes(entry.bytes) }),
-                ]),
-                el('div', { className: 'key-preview', text: `${entry.valueType} · ${entry.preview}` }),
-                el('div', { className: 'key-meta-row' }, [
-                  el('div', { className: 'tag-list' }, [
-                    isRetired && el('span', { className: 'tag tag-retired', text: '已废弃' }),
-                    entry.huge && el('span', { className: 'tag tag-huge', text: '超大' }),
-                    entry.isActive && el('span', { className: 'tag tag-active', text: '活跃' }),
-                    entry.isFalseValue && el('span', { className: 'tag tag-warn', text: 'false' }),
-                    entry.isProtected && el('span', { className: 'tag tag-lock', text: '已加锁' }),
-                  ]),
-                  el('div', { className: 'key-actions' }, [
-                    el('button', {
-                      type: 'button',
-                      className: 'btn btn-sm btn-ghost',
-                      text: entry.canPrune && isGm() ? '查看/裁剪' : '查看',
-                      onClick: () => openSubtreeModal(scope, entry.key),
-                    }),
-                    el('button', {
-                      type: 'button',
-                      className: 'btn btn-sm btn-ghost',
-                      text: entry.isProtected ? '解锁' : '加锁',
-                      title: entry.isProtected ? '解除本地保护' : '加入本地保护白名单，防止误删',
-                      onClick: () => {
-                        state.protectedKeys[scope] = toggleProtectedKey(state.roomId, scope, entry.key);
-                        if (state.protectedKeys[scope].has(entry.key)) {
-                          state.selectedKeys[scope].delete(entry.key);
-                        }
-                        renderAll();
-                      },
-                    }),
-                  ]),
-                ]),
-              ]),
-            ]);
-          })),
-        ]),
-      ]);
-      nodes.push(groupCard);
-    }
-  }
-
-  dom.workspace.replaceChildren(...nodes);
+  dom.workspace.replaceChildren(
+    el('div', { className: 'toolbar' }, [
+      el('div', { className: 'toolbar-row' }, [searchInput]),
+      chipRow,
+    ]),
+    groupsContainer,
+  );
 }
 
 function openSmartCleanModal() {
@@ -735,41 +781,120 @@ function openSubtreeModal(scope, key) {
   const value = meta[key];
   const subtree = analyzeSubtree(value);
   const selectedSubKeys = new Set();
+  const totalKeyBytes = entryBytes(key, value);
   let viewMode = subtree.entries.length > 0 ? 'tree' : 'json';
   let subSearch = '';
+  let displayLimit = SUBTREE_PAGE_SIZE;
   let deleteIfEmpty = false;
 
-  const renderModal = () => {
-    const bodyNodes = [];
-    const totalKeyBytes = entryBytes(key, value);
+  const listWrap = el('div', { className: 'card-stack' });
+  const pruneBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-danger',
+    disabled: true,
+    text: '请先勾选子项',
+    onClick: async () => {
+      closeModal();
+      await runCleanup(scope, { pruneMap: { [key]: [...selectedSubKeys] }, deleteIfEmpty });
+    },
+  });
 
-    bodyNodes.push(el('div', { className: 'toolbar-row' }, [
-      subtree.entries.length > 0 && el('button', {
+  const updatePruneButton = () => {
+    if (selectedSubKeys.size === 0 || state.busy) {
+      pruneBtn.disabled = true;
+      pruneBtn.textContent = '请先勾选子项';
+      return;
+    }
+    const sim = simulateCleanup(meta, { pruneMap: { [key]: [...selectedSubKeys] } });
+    pruneBtn.disabled = false;
+    pruneBtn.textContent = `移除 ${selectedSubKeys.size} 项 (-${formatBytes(sim.savedBytes)})`;
+  };
+
+  const renderTreeListOnly = () => {
+    const q = subSearch.trim().toLowerCase();
+    const filtered = subtree.entries.filter(item => !q
+      || `${item.label} ${item.pathKey} ${item.preview}`.toLowerCase().includes(q));
+
+    if (filtered.length === 0) {
+      listWrap.replaceChildren(el('div', { className: 'empty-state', text: '无匹配子项' }));
+      return;
+    }
+
+    const visible = filtered.slice(0, displayLimit);
+    const remaining = filtered.length - visible.length;
+    const nodes = [
+      el('div', { className: 'check-list' }, visible.map(item => {
+        const checked = selectedSubKeys.has(item.pathKey);
+        return el('label', { className: 'check-row' }, [
+          isGm() && el('input', {
+            className: 'key-check',
+            type: 'checkbox',
+            checked,
+            onChange: e => {
+              if (e.target.checked) selectedSubKeys.add(item.pathKey);
+              else selectedSubKeys.delete(item.pathKey);
+              updatePruneButton();
+            },
+          }),
+          el('div', { className: 'key-main' }, [
+            el('div', { className: 'key-top' }, [
+              el('span', { className: 'key-name', text: item.label }),
+              el('span', { className: 'key-bytes tabular', text: formatBytes(item.bytes) }),
+            ]),
+            el('div', { className: 'key-preview', text: `${item.valueType} · ${item.preview}` }),
+            item.isAuthored && el('div', { className: 'tag-list', style: 'margin-top:4px' }, [
+              el('span', { className: 'tag tag-authored', text: '检测到自制/已编辑标记，谨慎移除' }),
+            ]),
+          ]),
+        ]);
+      })),
+    ];
+
+    if (remaining > 0) {
+      nodes.push(el('button', {
         type: 'button',
-        className: `btn btn-sm ${viewMode === 'tree' ? 'btn-primary' : 'btn-ghost'}`,
-        text: `子项裁剪 (${subtree.count})`,
-        onClick: () => { viewMode = 'tree'; renderModal(); },
-      }),
-      el('button', {
-        type: 'button',
-        className: `btn btn-sm ${viewMode === 'json' ? 'btn-primary' : 'btn-ghost'}`,
-        text: '原始 JSON',
-        onClick: () => { viewMode = 'json'; renderModal(); },
-      }),
-      el('button', {
-        type: 'button',
-        className: 'btn btn-sm btn-ghost',
-        text: '复制 JSON',
-        onClick: async () => {
-          try {
-            await navigator.clipboard.writeText(JSON.stringify(value, null, 2));
-            setNotice('ok', `已复制 ${key} 的 JSON 到剪贴板。`);
-          } catch {
-            setNotice('warn', '浏览器限制了剪贴板写入，请在原始 JSON 框内手动复制。');
-          }
+        className: 'btn btn-ghost',
+        text: `显示更多（还有 ${remaining} 项，或直接搜索定位）`,
+        onClick: () => {
+          displayLimit += SUBTREE_PAGE_SIZE;
+          renderTreeListOnly();
         },
-      }),
-    ]));
+      }));
+    }
+
+    listWrap.replaceChildren(...nodes);
+  };
+
+  const renderModal = () => {
+    const bodyNodes = [
+      el('div', { className: 'toolbar-row' }, [
+        subtree.entries.length > 0 && el('button', {
+          type: 'button',
+          className: `btn btn-sm ${viewMode === 'tree' ? 'btn-primary' : 'btn-ghost'}`,
+          text: `子项裁剪 (${subtree.count})`,
+          onClick: () => { viewMode = 'tree'; renderModal(); },
+        }),
+        el('button', {
+          type: 'button',
+          className: `btn btn-sm ${viewMode === 'json' ? 'btn-primary' : 'btn-ghost'}`,
+          text: '原始 JSON',
+          onClick: () => { viewMode = 'json'; renderModal(); },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-sm btn-ghost',
+          text: '复制 JSON',
+          onClick: async () => {
+            try {
+              await navigator.clipboard.writeText(JSON.stringify(value, null, 2));
+              setNotice('ok', `已复制 ${key} 的 JSON 到剪贴板。`);
+            } catch {
+              setNotice('warn', '浏览器限制了剪贴板写入，请在原始 JSON 框内手动复制。');
+            }
+          },
+        }),
+      ]),
+    ];
 
     if (viewMode === 'json') {
       bodyNodes.push(el('pre', { className: 'code-box', text: JSON.stringify(value, null, 2) }));
@@ -779,50 +904,19 @@ function openSubtreeModal(scope, key) {
         type: 'search',
         placeholder: '筛选子项名称或内容…',
         value: subSearch,
-        onInput: e => { subSearch = e.target.value; renderModal(); },
+        onInput: e => {
+          subSearch = e.target.value;
+          displayLimit = SUBTREE_PAGE_SIZE;
+          renderTreeListOnly();
+        },
       }));
-
-      const q = subSearch.trim().toLowerCase();
-      const filtered = subtree.entries.filter(item => !q
-        || `${item.label} ${item.pathKey} ${item.preview}`.toLowerCase().includes(q));
-
-      if (filtered.length === 0) {
-        bodyNodes.push(el('div', { className: 'empty-state', text: '无匹配子项' }));
-      } else {
-        bodyNodes.push(el('div', { className: 'check-list' }, filtered.map(item => {
-          const checked = selectedSubKeys.has(item.pathKey);
-          return el('label', { className: 'check-row' }, [
-            isGm() && el('input', {
-              className: 'key-check',
-              type: 'checkbox',
-              checked,
-              onChange: e => {
-                if (e.target.checked) selectedSubKeys.add(item.pathKey);
-                else selectedSubKeys.delete(item.pathKey);
-                renderModal();
-              },
-            }),
-            el('div', { className: 'key-main' }, [
-              el('div', { className: 'key-top' }, [
-                el('span', { className: 'key-name', text: item.label }),
-                el('span', { className: 'key-bytes tabular', text: formatBytes(item.bytes) }),
-              ]),
-              el('div', { className: 'key-preview', text: `${item.valueType} · ${item.preview}` }),
-              item.isAuthored && el('div', { className: 'tag-list', style: 'margin-top:4px' }, [
-                el('span', { className: 'tag tag-authored', text: '检测到自制/已编辑标记，谨慎移除' }),
-              ]),
-            ]),
-          ]);
-        })));
-      }
+      renderTreeListOnly();
+      bodyNodes.push(listWrap);
     }
-
-    const sim = selectedSubKeys.size > 0
-      ? simulateCleanup(meta, { pruneMap: { [key]: [...selectedSubKeys] } })
-      : null;
 
     const footNodes = [];
     if (isGm() && viewMode === 'tree') {
+      updatePruneButton();
       footNodes.push(el('label', { className: 'inline-label' }, [
         el('input', {
           type: 'checkbox',
@@ -833,16 +927,7 @@ function openSubtreeModal(scope, key) {
       ]));
       footNodes.push(el('div', { className: 'selection-actions' }, [
         el('button', { type: 'button', className: 'btn btn-ghost', text: '关闭', onClick: closeModal }),
-        el('button', {
-          type: 'button',
-          className: 'btn btn-danger',
-          disabled: selectedSubKeys.size === 0 || state.busy,
-          text: sim ? `移除 ${selectedSubKeys.size} 项 (-${formatBytes(sim.savedBytes)})` : '请先勾选子项',
-          onClick: async () => {
-            closeModal();
-            await runCleanup(scope, { pruneMap: { [key]: [...selectedSubKeys] }, deleteIfEmpty });
-          },
-        }),
+        pruneBtn,
       ]));
     } else {
       footNodes.push(el('span', { className: 'simple-card-sub tabular', text: `共 ${formatBytes(totalKeyBytes)}` }));
@@ -1019,6 +1104,7 @@ function openBackupsModal() {
           text: '备份场景',
           onClick: () => {
             saveSnapshot(state.roomId, { scope: 'scene', label: '手动备份（场景）', data: state.sceneMeta });
+            refreshSnapshotCount();
             renderTopbarAndQuota();
             renderModal();
           },
@@ -1029,6 +1115,7 @@ function openBackupsModal() {
           text: '备份房间',
           onClick: () => {
             saveSnapshot(state.roomId, { scope: 'room', label: '手动备份（房间）', data: state.roomMeta });
+            refreshSnapshotCount();
             renderTopbarAndQuota();
             renderModal();
           },
@@ -1136,6 +1223,7 @@ function openBackupsModal() {
               text: '删除',
               onClick: () => {
                 deleteSnapshot(state.roomId, snap.id);
+                refreshSnapshotCount();
                 renderTopbarAndQuota();
                 renderModal();
               },
@@ -1249,7 +1337,7 @@ function openCherryPickRestoreModal(snapshot, { allowScopeChoice = false, onBack
   renderModal();
 }
 
-function renderWorkspace() {
+function renderWorkspace(analyses = null) {
   if (!state.ready) {
     dom.workspace.replaceChildren(el('div', { className: 'empty-state', text: '正在连接 Owlbear Rodeo 房间…' }));
     return;
@@ -1267,14 +1355,17 @@ function renderWorkspace() {
     );
     return;
   }
-  if (state.activeTab === 'scene') renderScopeWorkspace('scene');
-  else renderScopeWorkspace('room');
+  if (state.activeTab === 'scene') renderScopeWorkspace('scene', analyses?.scene || null);
+  else renderScopeWorkspace('room', analyses?.room || null);
 }
 
 function renderAll() {
-  renderTopbarAndQuota();
+  clearTimeout(renderTimer);
+  renderTimer = null;
+  const analyses = state.ready && isGm() ? computeAnalyses() : null;
+  renderTopbarAndQuota(analyses);
   renderNotice();
-  renderWorkspace();
+  renderWorkspace(analyses);
   renderSelectionBar();
 }
 
@@ -1295,6 +1386,7 @@ async function refreshAll(silent = false) {
       return;
     }
 
+    refreshSnapshotCount();
     const [ready, roomMeta] = await Promise.all([
       OBR.scene.isReady(),
       OBR.room.getMetadata(),
@@ -1366,6 +1458,7 @@ OBR.onReady(async () => {
     state.protectedKeys.scene = readProtectedKeys(state.roomId, 'scene');
     state.protectedKeys.room = readProtectedKeys(state.roomId, 'room');
     state.retiredNamespaces = readRetiredNamespaces(state.roomId);
+    refreshSnapshotCount();
     state.ready = true;
 
     const theme = await OBR.theme.getTheme().catch(() => null);
@@ -1385,18 +1478,23 @@ OBR.onReady(async () => {
     OBR.scene.onMetadataChange(meta => {
       if (!isGm() || !state.sceneReady || state.busy) return;
       state.sceneMeta = meta || {};
-      renderAll();
+      scheduleRenderAll();
     });
     OBR.room.onMetadataChange(meta => {
       if (!isGm() || state.busy) return;
       state.roomMeta = meta || {};
-      renderAll();
+      scheduleRenderAll();
     });
     OBR.broadcast.onMessage(ACTIVITY_CHANNEL, ({ data }) => {
       if (data?.kind !== 'activity-state') return;
-      state.activeKeys.scene = new Set(Array.isArray(data.sceneKeys) ? data.sceneKeys : []);
-      state.activeKeys.room = new Set(Array.isArray(data.roomKeys) ? data.roomKeys : []);
-      renderAll();
+      const nextScene = new Set(Array.isArray(data.sceneKeys) ? data.sceneKeys : []);
+      const nextRoom = new Set(Array.isArray(data.roomKeys) ? data.roomKeys : []);
+      if (setsEqual(state.activeKeys.scene, nextScene) && setsEqual(state.activeKeys.room, nextRoom)) {
+        return;
+      }
+      state.activeKeys.scene = nextScene;
+      state.activeKeys.room = nextRoom;
+      scheduleRenderAll();
     });
 
     void OBR.broadcast.sendMessage(ACTIVITY_CHANNEL, { request: 'activity' }, { destination: 'LOCAL' }).catch(() => {});

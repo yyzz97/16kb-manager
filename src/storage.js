@@ -1,8 +1,51 @@
 import { STORAGE_PREFIX, MAX_SNAPSHOTS } from './constants.js';
 import { utf8Bytes, isPlainObject } from './analyzer.js';
 
-function getStorage(storage) {
-  return storage ?? globalThis.localStorage;
+const memoryFallbackMap = new Map();
+const memoryFallbackStore = {
+  getItem(k) { return memoryFallbackMap.has(k) ? memoryFallbackMap.get(k) : null; },
+  setItem(k, v) { memoryFallbackMap.set(k, String(v)); },
+  removeItem(k) { memoryFallbackMap.delete(k); },
+};
+
+function resolveStorage(storage) {
+  if (storage) return storage;
+  try {
+    const ls = globalThis.localStorage;
+    if (ls && typeof ls.getItem === 'function' && typeof ls.setItem === 'function') {
+      return ls;
+    }
+  } catch {
+    // Edge strict tracking prevention may throw SecurityError when accessing localStorage in cross-origin iframes
+  }
+  return memoryFallbackStore;
+}
+
+function safeGetItem(store, key) {
+  try {
+    const val = store.getItem(key);
+    if (val !== null && val !== undefined) return val;
+  } catch {
+    // Fallback to in-memory store
+  }
+  return store === memoryFallbackStore ? null : memoryFallbackStore.getItem(key);
+}
+
+function safeSetItem(store, key, value) {
+  try {
+    store.setItem(key, value);
+    return { ok: true, quota: false };
+  } catch (err) {
+    const isQuota = err?.name === 'QuotaExceededError'
+      || err?.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+      || err?.code === 22
+      || err?.code === 1014;
+    if (!isQuota && store !== memoryFallbackStore) {
+      memoryFallbackStore.setItem(key, value);
+      return { ok: true, quota: false };
+    }
+    return { ok: false, quota: isQuota };
+  }
 }
 
 function safeRoomKey(roomId) {
@@ -23,7 +66,7 @@ function snapshotStorageKey(roomId) {
 
 export function readRetiredNamespaces(roomId, storage) {
   try {
-    const raw = getStorage(storage).getItem(retiredStorageKey(roomId));
+    const raw = safeGetItem(resolveStorage(storage), retiredStorageKey(roomId));
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
     return new Set(parsed.filter(item => typeof item === 'string' && item.length > 0));
@@ -34,11 +77,7 @@ export function readRetiredNamespaces(roomId, storage) {
 
 export function writeRetiredNamespaces(roomId, namespaces, storage) {
   const list = [...new Set(Array.from(namespaces || []).filter(n => typeof n === 'string' && n.length > 0))].sort();
-  try {
-    getStorage(storage).setItem(retiredStorageKey(roomId), JSON.stringify(list));
-  } catch {
-    // Ignore storage quota errors
-  }
+  safeSetItem(resolveStorage(storage), retiredStorageKey(roomId), JSON.stringify(list));
   return new Set(list);
 }
 
@@ -51,7 +90,7 @@ export function toggleRetiredNamespace(roomId, namespace, storage) {
 
 export function readProtectedKeys(roomId, scope, storage) {
   try {
-    const raw = getStorage(storage).getItem(lockStorageKey(roomId, scope));
+    const raw = safeGetItem(resolveStorage(storage), lockStorageKey(roomId, scope));
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
     return new Set(parsed.filter(item => typeof item === 'string' && item.length > 0));
@@ -62,11 +101,7 @@ export function readProtectedKeys(roomId, scope, storage) {
 
 export function writeProtectedKeys(roomId, scope, keys, storage) {
   const list = [...new Set(Array.from(keys || []).filter(k => typeof k === 'string' && k.length > 0))].sort();
-  try {
-    getStorage(storage).setItem(lockStorageKey(roomId, scope), JSON.stringify(list));
-  } catch {
-    // Ignore storage quota errors for lock list
-  }
+  safeSetItem(resolveStorage(storage), lockStorageKey(roomId, scope), JSON.stringify(list));
   return new Set(list);
 }
 
@@ -79,7 +114,7 @@ export function toggleProtectedKey(roomId, scope, key, storage) {
 
 export function listSnapshots(roomId, storage) {
   try {
-    const raw = getStorage(storage).getItem(snapshotStorageKey(roomId));
+    const raw = safeGetItem(resolveStorage(storage), snapshotStorageKey(roomId));
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(s => s && typeof s.id === 'string' && isPlainObject(s.data));
@@ -89,22 +124,19 @@ export function listSnapshots(roomId, storage) {
 }
 
 function persistSnapshots(roomId, snapshots, storage) {
-  const store = getStorage(storage);
+  const store = resolveStorage(storage);
   const key = snapshotStorageKey(roomId);
   let trimmed = snapshots.slice(0, MAX_SNAPSHOTS);
   while (trimmed.length > 0) {
-    try {
-      store.setItem(key, JSON.stringify(trimmed));
+    const res = safeSetItem(store, key, JSON.stringify(trimmed));
+    if (res.ok) return trimmed;
+    if (!res.quota) {
+      memoryFallbackStore.setItem(key, JSON.stringify(trimmed));
       return trimmed;
-    } catch {
-      trimmed = trimmed.slice(0, trimmed.length - 1);
     }
+    trimmed = trimmed.slice(0, trimmed.length - 1);
   }
-  try {
-    store.setItem(key, '[]');
-  } catch {
-    // Give up gracefully
-  }
+  safeSetItem(store, key, '[]');
   return [];
 }
 
@@ -163,7 +195,6 @@ export function parseImportPayload(rawText) {
       exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : null,
     };
   }
-  // Also accept raw metadata JSON object directly!
   return {
     scope: null,
     data: parsed,

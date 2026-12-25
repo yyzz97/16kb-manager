@@ -309,6 +309,8 @@ export function buildSmartCleanPlan({
   sceneReady = false,
   sceneMeta = {},
   roomMeta = {},
+  sceneAnalysis = null,
+  roomAnalysis = null,
   protectedKeys = { scene: new Set(), room: new Set() },
   activeKeys = { scene: new Set(), room: new Set() },
   retiredNamespaces = new Set(),
@@ -336,11 +338,13 @@ export function buildSmartCleanPlan({
 
   const topHeavy = [];
   if (sceneReady) {
-    for (const entry of analyzeMetadata(sceneMeta).keys.slice(0, 3)) {
+    const sa = sceneAnalysis || analyzeMetadata(sceneMeta);
+    for (const entry of sa.keys.slice(0, 3)) {
       if (entry.bytes >= 1024) topHeavy.push({ scope: 'scene', ...entry });
     }
   }
-  for (const entry of analyzeMetadata(roomMeta).keys.slice(0, 3)) {
+  const ra = roomAnalysis || analyzeMetadata(roomMeta);
+  for (const entry of ra.keys.slice(0, 3)) {
     if (entry.bytes >= 1024) topHeavy.push({ scope: 'room', ...entry });
   }
   topHeavy.sort((a, b) => b.bytes - a.bytes);
